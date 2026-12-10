@@ -2,7 +2,7 @@
 
 全本機的 Windows 語音輸入工具，用法和 Typeless 一樣：按右 Alt 說話，放開後自動辨識、修稿，貼到游標所在位置。語音與文字都不會離開這台電腦。
 
-- 版本：1.1.6
+- 版本：1.1.7
 - 作者：林凌禕
 - 授權：MIT
 
@@ -96,9 +96,18 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 
 雙擊 `啟動Saydown.bat`。原始碼版的設定與資料都存在程式資料夾，第一次啟動會用 `config.example.json` 產生 `config.json`。
 
+### 自動測試
+
+```
+uv pip install --python .venv\Scripts\python.exe pytest
+.venv\Scripts\python.exe -m pytest tests
+```
+
+測試涵蓋文字處理（去贅字、幻覺署名過濾、換行口令）、錄音中分段辨識、自動學詞的比對與啟動順序，不需要麥克風、顯示卡或 Ollama。
+
 ### 自己打包安裝檔
 
-另外安裝 PyInstaller（`uv pip install --python .venv\Scripts\python.exe pyinstaller`）與 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，再執行：
+另外安裝 PyInstaller 與 pytest（`uv pip install --python .venv\Scripts\python.exe pyinstaller pytest`）與 [Inno Setup 6](https://jrsoftware.org/isinfo.php)，再執行（會先跑自動測試，沒過就不打包）：
 
 ```
 .venv\Scripts\python.exe packaging\build.py
@@ -170,6 +179,14 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 - 右 Alt 會被 Saydown 占用；需要用到右 Alt 組合鍵時，可在 `hotkeys` 換成別的鍵。
 
 ## 版本紀錄
+
+### 1.1.7（2026-12-10）
+
+- 新電腦第一次下載語音辨識模型時，不會再因為下載太久被守護程式當成卡住、每 3 分鐘重開一次。
+- 正常講到「字幕」的話不會再被吃掉：以前一段話以「字幕」開頭（例如「字幕的字太小了」）會整段消失，「字幕製作要完成」這類句尾也會被切掉。
+- 句尾黏著「MING PAO」時只切掉這幾個字，不再連前面的句子一起刪；「我在看明報的新聞」這種正常句子不受影響。
+- 「感謝大家觀看今天的表演」這類較長的正常句子不再被當成影片結尾的客套話丟掉（10 字以內的「感謝觀看」「請訂閱我的頻道」仍會濾掉）。
+- 新增自動測試，打包前會先跑過。
 
 ### 1.1.6（2026-12-10）
 

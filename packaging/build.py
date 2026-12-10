@@ -4,7 +4,7 @@ r"""打包 Saydown：PyInstaller 產生 dist/Saydown，再用 Inno Setup 做成�
 預設兩個版本都打包：
   GPU 版 dist/Saydown-Setup-<版本>.exe：含 NVIDIA 函式庫（約 2 GB），有 NVIDIA 顯示卡的電腦用
   CPU 版 dist/Saydown-Setup-<版本>-CPU.exe：不含 NVIDIA 函式庫，沒有顯示卡的電腦用
-加 --gpu 或 --cpu 只打包其中一個。
+加 --gpu 或 --cpu 只打包其中一個。打包前會先跑自動測試（tests/），沒過就停；加 --skip-tests 跳過。
 """
 
 import os
@@ -38,7 +38,17 @@ def build(flavor):
     print(f"完成：dist/Saydown-Setup-{__version__}{suffix}.exe")
 
 
+def run_tests():
+    """打包前先跑自動測試，沒過就不打包（加 --skip-tests 跳過）。"""
+    if "--skip-tests" in sys.argv[1:]:
+        return
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"], cwd=ROOT)
+    if result.returncode != 0:
+        raise SystemExit("自動測試沒有通過，不打包")
+
+
 if __name__ == "__main__":
+    run_tests()
     picked = [f for f in FLAVORS if f"--{f}" in sys.argv[1:]] or list(FLAVORS)
     for flavor in picked:
         build(flavor)

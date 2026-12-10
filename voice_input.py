@@ -91,17 +91,42 @@ def silence_cut(audio):
     return chunker.pick_cut(speech, len(audio), CHUNK_MIN_GAP, CHUNK_TAIL_GAP)
 
 # Whisper 在靜音或雜音時常見的幻覺句，整句符合就丟掉
+# 字幕署名：「字幕志願者 ○○」「字幕製作：○○」「中文字幕由 Amara.org 社群提供」。
+# 只認署名的寫法，正常講到字幕的句子（「字幕的字太小了」「字幕製作要完成」）不受影響
+SUBTITLE_CREDIT = (
+    r"(?:中文)?字幕(?:志願者|志愿者|組|组|由[^，。！？]*提供"
+    r"|(?:製作|制作|提供|翻譯|翻译|校對|校对)?\s*[：:])"
+)
+# 不管多長都一定是幻覺的署名
 HALLUCINATIONS = re.compile(
     r"^[\s，。！？、]*("
-    r"字幕.*|.*請不吝點[贊讚].*|.*訂閱.*頻道.*|.*感謝.*觀看.*|.*明鏡與點點.*|謝謝大家"
-    r")[\s，。！？、]*$"
+    r"" + SUBTITLE_CREDIT + r".*|.*請不吝點[贊讚].*|.*明鏡與點點.*|.*Amara\.org.*"
+    r")[\s，。！？、]*$",
+    re.IGNORECASE,
 )
-# 幻覺署名也會黏在正常句子後面（例如「…三樓。字幕志願者 楊茜茜」），把結尾這段切掉
+# 影片結尾常見的客套話：整段只有這麼短時才當成幻覺（「感謝大家觀看今天的表演」這種正常句子要留著）
+HALLUCINATION_SHORT = re.compile(
+    r"^[\s，。！？、]*(.*訂閱.*頻道.*|.*感謝.*觀看.*|謝謝大家)[\s，。！？、]*$"
+)
+SHORT_HALLUCINATION_LEN = 10  # 「請訂閱我的頻道」「感謝您的觀看」都在 10 字內
+
+
+def is_hallucination(text):
+    """整段都是 Whisper 在靜音或雜音時編出來的話。"""
+    return bool(HALLUCINATIONS.match(text)) or (
+        len(text.strip()) <= SHORT_HALLUCINATION_LEN and bool(HALLUCINATION_SHORT.match(text))
+    )
+
+
+# 幻覺署名也會黏在正常句子後面（例如「…三樓。字幕志願者 楊茜茜」），把結尾這段切掉。
+# 只從署名本身開始切，不連前面的字一起刪（「今天天氣很好MING PAO」留下「今天天氣很好」）；
+# 「明報」是一般詞，要在句首或標點後才算（「我在看明報的新聞」不受影響）
 HALLUCINATION_TAIL = re.compile(
     r"[\s，、]*("
-    r"(中文)?字幕(志願者|志愿者|製作|制作|提供|組|组|翻譯|翻译|校對|校对|由|：|:)[^，。！？]*"
-    r"|[^，。！？]*請不吝點[贊讚][^，。！？]*|[^，。！？]*明鏡與點點[^，。！？]*"
-    r"|[^，。！？]*Amara\.org[^，。！？]*|[^，。！？]*(MING PAO|明報)[^，。！？]*"
+    r"" + SUBTITLE_CREDIT + r"[^，。！？]*"
+    r"|請不吝點[贊讚][^，。！？]*|(?:支持)?明鏡與點點[^，。！？]*"
+    r"|(?:[^，。！？]*?)Amara\.org[^，。！？]*|MING PAO[^，。！？]*"
+    r"|(?:^|(?<=[。！？，、\s]))明報[^，。！？]*"
     r")[\s，。！？、]*$",
     re.IGNORECASE,
 )
@@ -835,7 +860,6 @@ class VoiceInput:
         self.bind_hotkeys()
         threading.Thread(target=self.worker, daemon=True).start()
         threading.Thread(target=self.controller, daemon=True).start()
-        threading.Thread(target=self.watch_config, daemon=True).start()
         self.set_state("idle", "待命中　" + self.hotkey_summary())
         log.info("就緒，快捷鍵：%s", self.hotkey_summary())
         if downloaded:
@@ -1435,7 +1459,7 @@ class VoiceInput:
         kept = [s for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
         # 先轉成繁體再比對，幻覺句不管出現在哪一段都丟掉
         pieces = [self.cc.convert(s.text).translate(PUNCT_FIX) for s in kept]
-        text = "".join(p for p in pieces if not HALLUCINATIONS.match(p)).strip()
+        text = "".join(p for p in pieces if not is_hallucination(p)).strip()
         if not text:
             if not quick:
                 if pieces:
@@ -1446,7 +1470,7 @@ class VoiceInput:
         trimmed = HALLUCINATION_TAIL.sub("", text)
         if trimmed != text and not quick:
             log.info("切掉結尾疑似幻覺的署名（%d 字）", len(text) - len(trimmed))
-        if HALLUCINATIONS.match(trimmed) or not trimmed:
+        if not trimmed or is_hallucination(trimmed):
             return ""
         return strip_fillers(trimmed)
 
@@ -1745,6 +1769,9 @@ class VoiceInput:
         self.icon.stop()
 
     def run(self):
+        # 心跳一啟動就開始跳：第一次下載 3 GB 語音模型可能要好幾分鐘，
+        # 以前載完才開始跳，守護程式會把下載中的 Saydown 當成卡住，每 3 分鐘砍掉重開
+        threading.Thread(target=self.watch_config, daemon=True).start()
         threading.Thread(target=self.load_models, daemon=True).start()
         self.icon.run()
 

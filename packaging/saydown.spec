@@ -48,8 +48,9 @@ a = Analysis(
         *collect_data_files("opencc"),
     ],
     hiddenimports=[
-        "voice_input", "history", "settings", "saydown_guard", "glass", "importer", "learn",
+        "voice_input", "chunker", "history", "settings", "saydown_guard", "glass", "importer", "learn",
         "pystray._win32", "pypdf",
+        "hf_xet",  # 第一次下載語音模型走 Xet 比一般 HTTP 快；huggingface_hub 用 importlib 找它，PyInstaller 看不到
         *collect_submodules("comtypes", filter=lambda name: ".test" not in name),
     ],
     excludes=["matplotlib", "IPython", "pytest", "comtypes.test"],

@@ -11,3 +11,4 @@ sounddevice
 opencc-python-reimplemented
 comtypes
 pypdf
+hf_xet

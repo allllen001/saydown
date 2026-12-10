@@ -67,17 +67,28 @@ import winsound  # noqa: E402
 from faster_whisper import WhisperModel  # noqa: E402
 from faster_whisper.utils import download_model  # noqa: E402
 from opencc import OpenCC  # noqa: E402
+from faster_whisper.vad import VadOptions, get_speech_timestamps  # noqa: E402
+import chunker  # noqa: E402
 import clip  # noqa: E402
 import history  # noqa: E402
 import icon  # noqa: E402
 import learn  # noqa: E402
 import mousehook  # noqa: E402
 from overlay import Overlay  # noqa: E402
-from PIL import Image, ImageDraw  # noqa: E402
 
 SAMPLE_RATE = 16000
 PREVIEW_INTERVAL = 0.8  # 錄音中多久更新一次即時預覽（秒）
 PREVIEW_WINDOW = 10  # 即時預覽只辨識最近幾秒，長段口述也不會越來越慢
+# 錄音中分段辨識（chunker.py）：只在至少這麼久的停頓處切開；說話結束後安靜這麼久也可以先切
+CHUNK_MIN_GAP = int(0.3 * SAMPLE_RATE)
+CHUNK_TAIL_GAP = int(0.8 * SAMPLE_RATE)
+CHUNK_VAD = VadOptions(min_silence_duration_ms=250, speech_pad_ms=100)
+
+
+def silence_cut(audio):
+    """在還沒辨識的錄音裡找停頓當切點，回傳 (切點, 切點前有沒有說話)。"""
+    speech = get_speech_timestamps(audio, CHUNK_VAD, sampling_rate=SAMPLE_RATE)
+    return chunker.pick_cut(speech, len(audio), CHUNK_MIN_GAP, CHUNK_TAIL_GAP)
 
 # Whisper 在靜音或雜音時常見的幻覺句，整句符合就丟掉
 HALLUCINATIONS = re.compile(
@@ -703,6 +714,8 @@ class VoiceInput:
         self.active_mode = None
         self.frames = []
         self.stream = None
+        self.chunker = None  # 這段錄音的分段辨識（chunker.py）
+        self.max_timer = None  # 免持錄音的時間上限
         self.selection = Selection()
         self.press_time = 0.0
         self.level = 0.0
@@ -1138,10 +1151,15 @@ class VoiceInput:
         self.frames = []
         self.press_time = time.time()
         self.selection = Selection()
-        session, selection = self.session, self.selection
-        self.control.put(lambda: self._open_stream(mode, session, selection))
+        try:
+            chunk_seconds = float(self.cfg.get("chunk_seconds", 10))
+        except (TypeError, ValueError):
+            chunk_seconds = 10.0
+        self.chunker = chunker.Chunker(self.frames, self.transcribe, silence_cut, chunk_seconds)
+        session, selection, chunk = self.session, self.selection, self.chunker
+        self.control.put(lambda: self._open_stream(mode, session, selection, chunk))
 
-    def _open_stream(self, mode, session, selection):
+    def _open_stream(self, mode, session, selection, chunk):
         if self.session != session or self.active_mode is None:
             return  # 還沒開始就已經放開或取消了
         try:
@@ -1160,6 +1178,8 @@ class VoiceInput:
             self.set_state("error", "無法開啟麥克風")
             self.overlay.flash("無法開啟麥克風", 3)
             return
+        # 邊說邊把說完的部分先辨識好，放開後只剩最後一小段要等
+        chunk.start()
         # 和錄音同時進行：有選取文字就改成「用說的改寫選取文字」
         threading.Thread(
             target=self.detect_selection, args=(selection, session), daemon=True
@@ -1182,6 +1202,7 @@ class VoiceInput:
         )
         timer.daemon = True
         timer.start()
+        self.max_timer = timer
 
     def controller(self):
         """依序執行錄音的開始與結束，確保同一段錄音一定先開後關。"""
@@ -1255,16 +1276,23 @@ class VoiceInput:
         self.active_mode = None
         self.locked = False
         duration = time.time() - self.press_time
-        selection = self.selection
-        self.control.put(lambda: self._close_stream(mode, duration, cancel, selection))
+        selection, chunk = self.selection, self.chunker
+        self.control.put(lambda: self._close_stream(mode, duration, cancel, selection, chunk))
 
-    def _close_stream(self, mode, duration, cancel, selection):
+    def _close_stream(self, mode, duration, cancel, selection, chunk):
         if self.stream is not None:
             self.stream.stop()
             self.stream.close()
             self.stream = None
-        frames = self.frames
-        self.frames = []
+        if self.max_timer is not None:
+            self.max_timer.cancel()  # 不然每段錄音都留一條 9 分鐘的計時執行緒
+            self.max_timer = None
+        if chunk is not None:
+            chunk.stop()
+        # 用這段錄音自己的音訊區塊：放開後馬上又按下時，self.frames 可能已經換成下一段的
+        frames = chunk.frames if chunk is not None else self.frames
+        if self.frames is frames:
+            self.frames = []
         if cancel:
             log.info("使用者取消錄音")
             self.set_state("idle", "待命中（已取消）")
@@ -1277,7 +1305,7 @@ class VoiceInput:
             self.overlay.flash("錄音太短，已略過")
             return
         audio = np.concatenate(frames).flatten()
-        self.jobs.put((mode, audio, selection))
+        self.jobs.put((mode, audio, selection, chunk))
         self.overlay.processing("辨識中")
         self.set_state("processing", "辨識中…")
 
@@ -1340,11 +1368,11 @@ class VoiceInput:
 
     def worker(self):
         while True:
-            mode, audio, selection = self.jobs.get()
+            mode, audio, selection, chunk = self.jobs.get()
             try:
                 self.reload_config()
                 selection.get()
-                self.process(mode, audio, selection.text, selection.app)
+                self.process(mode, audio, selection.text, selection.app, chunk)
             except Exception:
                 log.exception("處理失敗")
                 self.job_state("error", "處理失敗，請看記錄檔")
@@ -1356,6 +1384,18 @@ class VoiceInput:
     def transcribe(self, audio):
         with self.whisper_lock:
             return self.recognize(audio)
+
+    def transcribe_job(self, audio, chunk):
+        """錄音中已經分段辨識的，只辨識剩下的部分；分段出錯就整段重新辨識。回傳 (文字, 先辨識掉幾段)。"""
+        if chunk is not None:
+            try:
+                text = chunk.finish()
+                if chunk.error is None:
+                    return text, chunk.early
+                log.warning("錄音中分段辨識失敗，整段重新辨識：%r", chunk.error)
+            except Exception:
+                log.exception("錄音中分段辨識失敗，整段重新辨識")
+        return self.transcribe(audio), 0
 
     def whisper_prompt(self):
         """開頭說明＋詞庫，詞從最新的往回放，放到 token 上限為止（詞庫一多就只放得下一部分）。"""
@@ -1527,10 +1567,10 @@ class VoiceInput:
         out = re.sub(r"</?(?:原文|選取文字|口述指示)>", "", out)
         return out.strip()
 
-    def process(self, mode, audio, selected="", app=""):
+    def process(self, mode, audio, selected="", app="", chunk=None):
         t0 = time.time()
         unpolished = False
-        raw = self.transcribe(audio)
+        raw, early = self.transcribe_job(audio, chunk)
         t1 = time.time()
         if not raw:
             log.info("沒有辨識到內容（%.1fs 音訊）", len(audio) / SAMPLE_RATE)
@@ -1581,9 +1621,9 @@ class VoiceInput:
             result = result.removesuffix("。")  # 聊天訊息句尾不打句號，模型常忘記，由程式處理
         t2 = time.time()
         log.info(
-            "模式=%s%s 音訊=%.1fs 辨識=%.2fs 修稿=%.2fs 字數=%d→%d",
+            "模式=%s%s 音訊=%.1fs 辨識=%.2fs 修稿=%.2fs 字數=%d→%d%s",
             mode, "＋改寫選取" if selected else "", len(audio) / SAMPLE_RATE,
-            t1 - t0, t2 - t1, source_len, len(result),
+            t1 - t0, t2 - t1, source_len, len(result), f" 錄音中先辨識{early}段" if early else "",
         )
         if self.cfg.get("log_text", False):
             log.info("原文：%s｜選取：%s｜結果：%s", raw, selected, result)

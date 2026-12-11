@@ -12,7 +12,9 @@ from pathlib import Path
 FROZEN = getattr(sys, "frozen", False)
 SRC = Path(__file__).resolve().parent
 RES = Path(getattr(sys, "_MEIPASS", SRC))  # 唯讀資源：圖示、預設設定、CUDA DLL
-DATA = Path(os.environ["APPDATA"]) / "Saydown" if FROZEN else SRC
+# SAYDOWN_DATA：測試時把資料放到別的資料夾，不碰平常用的設定、詞庫和歷史紀錄
+DATA = (Path(os.environ["SAYDOWN_DATA"]) if os.environ.get("SAYDOWN_DATA")
+        else Path(os.environ["APPDATA"]) / "Saydown" if FROZEN else SRC)
 CONFIG_PATH = DATA / "config.json"
 DEFAULT_CONFIG = RES / "config.example.json"
 ICO_PATH = RES / "saydown.ico"

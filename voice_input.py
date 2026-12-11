@@ -354,8 +354,9 @@ EDIT_EXAMPLE = (
     "明天下午四點在會議室開會，敬請各位準時出席，如有任何問題，歡迎隨時與我聯繫。",
 )
 
-# 句首或標點後單獨出現的語助詞，直接刪掉，不靠模型判斷
-FILLERS = re.compile(r"(^|[，。！？、；\n])\s*(?:嗯+|恩+|呃+|欸+|ㄜ+)\s*[，、]?\s*")
+# 句首或標點後單獨出現的語助詞，直接刪掉，不靠模型判斷。
+# 恩、欸、ㄜ 也會是詞的開頭（恩師、恩慈、欸乃），後面要接標點或空白才算語助詞
+FILLERS = re.compile(r"(^|[，。！？、；\n])\s*(?:嗯+|呃+|(?:恩+|欸+|ㄜ+)(?=[\s，、。！？；]|$))\s*[，、]?\s*")
 
 
 # 「下午 3 點」→「下午3點」：中文和數字之間不留半形空白
@@ -372,6 +373,18 @@ def strip_fillers(text):
     return CJK_DIGIT_SPACE.sub("", FILLERS.sub(r"\1", text)).strip()
 
 
+def keep_dictionary_words(text, cc, words):
+    """OpenCC 會把詞庫裡的寫法改掉（例如「均一教育平台」→「平臺」），轉換後改回詞庫的寫法。"""
+    fixed = {}
+    for w in words:
+        converted = cc.convert(w)
+        if converted != w:
+            fixed[converted] = w
+    for converted in sorted(fixed, key=len, reverse=True):
+        text = text.replace(converted, fixed[converted])
+    return text
+
+
 # Whisper／OpenCC 偶爾會產生直排或小型標點，統一換回一般全形標點
 PUNCT_FIX = str.maketrans({"﹐": "，", "﹚": "，", "﹑": "、", "﹒": "。", "﹔": "；", "﹕": "：", "﹖": "？", "﹗": "！"})
 
@@ -382,13 +395,25 @@ def load_config():
     with open(paths.DEFAULT_CONFIG, encoding="utf-8") as f:
         cfg = json.load(f)
     with open(CONFIG_PATH, encoding="utf-8") as f:
-        cfg.update(json.load(f))
+        user = json.load(f)
+    if not isinstance(user, dict):
+        raise ValueError("設定檔的內容不是設定（最外層要是 { }）")
+    cfg.update(user)
     return cfg
 
 
 def polish_on(cfg):
     """關掉修稿時完全不用 Ollama：辨識結果轉成台灣繁體、去掉贅字就直接貼上。"""
     return cfg.get("polish", True)
+
+
+def number(cfg, key, default):
+    """設定檔裡的秒數、天數；手動改成文字或空白時用預設值，不要讓計時器或快捷鍵出錯。"""
+    try:
+        value = float(cfg.get(key, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value == value and value >= 0 else default  # 排除 NaN 和負數
 
 
 # 語音辨識模型的下載大小，第一次使用時告訴使用者要等多久
@@ -733,6 +758,7 @@ class VoiceInput:
         self.model = None
         self.device = None  # 實際用來辨識的裝置：cuda 或 cpu
         self.llm_ok = None  # 修稿模型能不能用：None＝還不知道，False＝連不上（改成一般聽寫）
+        self.llm_notice = False  # 剛變成連不上、還沒在浮動列說過原因
         self.whisper_lock = threading.Lock()  # 完整辨識優先，即時預覽搶不到就跳過
         self.jobs = queue.Queue()
         self.control = queue.Queue()
@@ -751,10 +777,11 @@ class VoiceInput:
         self.combo_held = False
         self.mouse_hook = None
         self.reload_lock = threading.Lock()
+        self.stop_lock = threading.Lock()
         self.session = 0
         self.active_key = None
         self.overlay = Overlay(lambda: self.level)
-        self.overlay.limit = config.get("max_seconds", 540)
+        self.overlay.limit = number(config, "max_seconds", 540)
         self.icon = pystray.Icon(
             "voice_input",
             make_icon("loading"),
@@ -804,6 +831,8 @@ class VoiceInput:
     def set_llm_ok(self, ok):
         if ok != self.llm_ok:
             log.info("修稿模型%s", "可以使用" if ok else "連不上，改成一般聽寫")
+            # 剛變成連不上：下一句貼上時在浮動列說一次「未修稿」和原因
+            self.llm_notice = ok is False
         self.llm_ok = ok
 
     def notify(self, title, message):
@@ -1051,8 +1080,11 @@ class VoiceInput:
             # 很久沒收到卻仍標記按著，代表放開事件遺失了（例如按著時鎖定螢幕），當成新的一次按下。
             if key in self.keys_down and now - last < 0.6:
                 return False
+            stale = key in self.keys_down  # 上一次放開沒收到
             self.keys_down.add(key)
-            if self.active_mode is None:
+            if stale and self.active_mode and self.active_key == key and not self.locked:
+                self.stop_recording()  # 按住說話的放開遺失了：這次按下當成放開，送出上一段
+            elif self.active_mode is None:
                 if mode == "cleanup" and translate_target(self.cfg) and self.polishing():
                     mode = "english"
                 self.start_recording(mode, key)
@@ -1061,7 +1093,7 @@ class VoiceInput:
         else:
             self.keys_down.discard(key)
             if self.active_key == key and self.active_mode and not self.locked:
-                if time.time() - self.press_time < self.cfg.get("tap_seconds", 0.35):
+                if time.time() - self.press_time < number(self.cfg, "tap_seconds", 0.35):
                     self.locked = True
                     self.refresh_label()
                 else:
@@ -1175,10 +1207,7 @@ class VoiceInput:
         self.frames = []
         self.press_time = time.time()
         self.selection = Selection()
-        try:
-            chunk_seconds = float(self.cfg.get("chunk_seconds", 10))
-        except (TypeError, ValueError):
-            chunk_seconds = 10.0
+        chunk_seconds = number(self.cfg, "chunk_seconds", 10.0)
         self.chunker = chunker.Chunker(self.frames, self.transcribe, silence_cut, chunk_seconds)
         session, selection, chunk = self.session, self.selection, self.chunker
         self.control.put(lambda: self._open_stream(mode, session, selection, chunk))
@@ -1200,7 +1229,7 @@ class VoiceInput:
             self.stream = None
             self.active_mode = None
             self.set_state("error", "無法開啟麥克風")
-            self.overlay.flash("無法開啟麥克風", 3)
+            self.overlay.flash("無法開啟麥克風，請確認麥克風有接上", 4)
             return
         # 邊說邊把說完的部分先辨識好，放開後只剩最後一小段要等
         chunk.start()
@@ -1221,7 +1250,7 @@ class VoiceInput:
             threading.Thread(target=self.live_preview, args=(session,), daemon=True).start()
         # 免持模式忘了關時，最長錄到上限就自動送出（Typeless 也是 9 分鐘）
         timer = threading.Timer(
-            self.cfg.get("max_seconds", 540),
+            number(self.cfg, "max_seconds", 540),
             lambda: self.active_mode and self.session == session and self.stop_recording(),
         )
         timer.daemon = True
@@ -1238,7 +1267,9 @@ class VoiceInput:
                 log.exception("錄音控制失敗")
 
     def detect_selection(self, selection, session):
-        capture_selection(selection, self.cfg, self.polishing())
+        # 用設定判斷、不看 llm_ok：Ollama 剛開回來時，preload_llm 要等一下才把 llm_ok 改回來，
+        # 這時先略過選取，接著修稿又恢復了，說的話就會直接蓋掉選取的文字
+        capture_selection(selection, self.cfg, polish_on(self.cfg))
         if selection.text:
             log.info("偵測到選取文字 %d 字，改寫模式", len(selection.text))
         if selection.text and self.active_mode and self.session == session:
@@ -1250,7 +1281,7 @@ class VoiceInput:
         if mode is None:
             return
         label = MODES[mode]["label"]
-        if self.selection.text:
+        if self.selection.text and self.polishing():
             label = "改寫選取文字" + ("" if mode in ("cleanup", "ask") else f"・{label}")
         self.overlay.relabel(("免持・" if self.locked else "") + label)
 
@@ -1294,10 +1325,11 @@ class VoiceInput:
 
     def stop_recording(self, cancel=False):
         """可在 hook、計時器等任何執行緒呼叫；實際關麥克風交給控制執行緒。"""
-        mode = self.active_mode
-        if mode is None:
-            return
-        self.active_mode = None
+        with self.stop_lock:  # 放開按鍵、Esc、時間到可能同時發生，只能送出一次
+            mode = self.active_mode
+            if mode is None:
+                return
+            self.active_mode = None
         self.locked = False
         duration = time.time() - self.press_time
         selection, chunk = self.selection, self.chunker
@@ -1305,8 +1337,11 @@ class VoiceInput:
 
     def _close_stream(self, mode, duration, cancel, selection, chunk):
         if self.stream is not None:
-            self.stream.stop()
-            self.stream.close()
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:  # 例如錄音中拔掉 USB 麥克風；已錄到的部分照樣處理
+                log.exception("關閉麥克風失敗")
             self.stream = None
         if self.max_timer is not None:
             self.max_timer.cancel()  # 不然每段錄音都留一條 9 分鐘的計時執行緒
@@ -1324,7 +1359,7 @@ class VoiceInput:
             return
         if self.cfg.get("beep", True):
             beep("stop")
-        if duration < self.cfg.get("min_seconds", 0.4) or not frames:
+        if duration < number(self.cfg, "min_seconds", 0.4) or not frames:
             self.set_state("idle", "待命中（錄音太短，已略過）")
             self.overlay.flash("錄音太短，已略過")
             return
@@ -1360,7 +1395,7 @@ class VoiceInput:
             polish_turned_on = polish_on(new) and not polish_on(self.cfg)
             self.cfg.update(new)
             set_language(translate_target(self.cfg))
-            self.overlay.limit = self.cfg.get("max_seconds", 540)
+            self.overlay.limit = number(self.cfg, "max_seconds", 540)
             log.info("已重新讀取設定檔")
             try:
                 self.icon.update_menu()  # 設定視窗改了翻譯開關等，系統匣選單的勾選也要跟著變
@@ -1393,14 +1428,17 @@ class VoiceInput:
     def worker(self):
         while True:
             mode, audio, selection, chunk = self.jobs.get()
-            try:
+            try:  # 設定檔壞掉不能害這段話沒貼出來
                 self.reload_config()
+            except Exception:
+                log.exception("重新讀取設定失敗")
+            try:
                 selection.get()
                 self.process(mode, audio, selection.text, selection.app, chunk)
             except Exception:
                 log.exception("處理失敗")
-                self.job_state("error", "處理失敗，請看記錄檔")
-                self.job_overlay().flash("處理失敗，請看記錄檔", 3)
+                self.job_state("error", "這段話處理失敗，請再說一次")
+                self.job_overlay().flash("這段話處理失敗，請再說一次", 3)
                 continue
             if self.jobs.empty() and self.active_mode is None:
                 self.set_state("idle", "待命中　" + self.hotkey_summary())
@@ -1441,6 +1479,10 @@ class VoiceInput:
         self._prompt_cache = (words, prompt)
         return prompt
 
+    def to_traditional(self, text):
+        """轉成台灣繁體用語，但詞庫裡的詞保留詞庫的寫法。"""
+        return keep_dictionary_words(self.cc.convert(text), self.cc, self.cfg.get("dictionary", []))
+
     def recognize(self, audio, quick=False):
         """呼叫端要先拿到 whisper_lock。quick＝即時預覽：只求快，不寫記錄。"""
         prompt = self.whisper_prompt()
@@ -1458,7 +1500,7 @@ class VoiceInput:
         # Whisper 原版的判斷：很可能沒人說話、而且辨識信心又低的片段，多半是雜音產生的幻覺
         kept = [s for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
         # 先轉成繁體再比對，幻覺句不管出現在哪一段都丟掉
-        pieces = [self.cc.convert(s.text).translate(PUNCT_FIX) for s in kept]
+        pieces = [self.to_traditional(s.text).translate(PUNCT_FIX) for s in kept]
         text = "".join(p for p in pieces if not is_hallucination(p)).strip()
         if not text:
             if not quick:
@@ -1601,7 +1643,9 @@ class VoiceInput:
             self.job_overlay().flash("沒有聽到說話聲")
             return
         if mode == "cleanup" and app:
-            mode = self.cfg.get("app_tones", DEFAULT_APP_TONES).get(app, mode)
+            tone = self.cfg.get("app_tones", DEFAULT_APP_TONES).get(app, mode)
+            if tone in ("cleanup", "formal", "chat"):  # 手動改設定檔打錯字時照一般聽寫，不要整句失敗
+                mode = tone
         polish = self.polishing()
         if polish:
             label = "改寫" if selected else MODES[mode]["label"]
@@ -1609,6 +1653,10 @@ class VoiceInput:
             self.job_state("processing", f"{label}中…")
         if not polish:
             # 辨識結果已經轉成台灣繁體、去掉贅字；翻譯和正式語氣都要靠修稿模型，這裡一律照原話貼上
+            if polish_on(self.cfg) and self.llm_notice:
+                # 開始錄音時就發現連不上（preload_llm），不會走到下面的失敗處理，這裡補說一次原因
+                self.llm_notice = False
+                unpolished = llm_problem(self.cfg)
             result = apply_voice_breaks(raw)
             source_len = len(raw)
             if mode in ("english", "ask"):
@@ -1636,11 +1684,12 @@ class VoiceInput:
                 unpolished = llm_problem(self.cfg)
                 if unpolished != "修稿模型沒有回應":
                     self.set_llm_ok(False)  # 連不上就先停用，下次開始錄音時再檢查
+                    self.llm_notice = False  # 這一句就會說原因
                 result, source_len = apply_voice_breaks(raw), len(raw)
                 if mode in ("english", "ask"):
                     mode = "cleanup"
         if MODES[mode]["traditional"] and polish:
-            result = strip_fillers(self.cc.convert(result).translate(PUNCT_FIX))
+            result = strip_fillers(self.to_traditional(result).translate(PUNCT_FIX))
         if mode == "chat" and not selected:
             result = result.removesuffix("。")  # 聊天訊息句尾不打句號，模型常忘記，由程式處理
         t2 = time.time()
@@ -1654,7 +1703,14 @@ class VoiceInput:
         self.job_overlay().hide()
         no_input = not selected and not self.focus_is_editable(app)
         # 預設說完的文字一律留在剪貼簿，貼錯地方或想再貼一次都能按 Ctrl+V
-        self.paste(result, keep=no_input or self.cfg.get("keep_clipboard", True))
+        try:
+            self.paste(result, keep=no_input or self.cfg.get("keep_clipboard", True))
+        except OSError:
+            # 剪貼簿被別的程式占住：這句話照樣存進歷史紀錄，使用者可以從那裡複製，不會整句不見
+            log.exception("貼上失敗")
+            self.job_overlay().flash("沒有貼上：剪貼簿被占用，請到歷史紀錄複製", 5)
+            no_input, unpolished = False, None
+            polish = False  # 沒貼上就不觀察改字
         if no_input:
             log.info("游標不在輸入框（%s），文字留在剪貼簿", app or "?")
             self.job_overlay().flash("沒有輸入框：文字已複製，按 Ctrl+V 貼上", 4)
@@ -1667,7 +1723,7 @@ class VoiceInput:
                 saved_mode = f"translate:{translate_target(self.cfg) or 'en'}" if mode == "english" else mode
                 history.add(
                     saved_mode, app, raw, selected, result, len(audio) / SAMPLE_RATE,
-                    t1 - t0, t2 - t1, self.cfg.get("history_keep_days", 30),
+                    t1 - t0, t2 - t1, number(self.cfg, "history_keep_days", 30),
                 )
             except Exception:
                 log.exception("寫入歷史紀錄失敗")
@@ -1688,16 +1744,17 @@ class VoiceInput:
 
     def _paste(self, text, keep=False):
         """貼到游標位置；keep＝文字留在剪貼簿（設定開著，或沒有輸入框讓使用者自己貼），否則還原原本的剪貼簿。"""
-        old = clip.snapshot()
+        old = None if keep else clip.snapshot()  # 要留在剪貼簿就不必備份（備份會逐一讀出圖片等大格式，很慢）
         clip.set_text(text)
         ours = clip.sequence()
-        time.sleep(0.05)
-        keyboard.send("ctrl+v")  # 判斷可能有誤，照樣送出貼上；真的沒有輸入框時不會有作用
-        if keep:
-            return
-        time.sleep(0.5)  # 等目標程式讀完剪貼簿再還原
-        if clip.sequence() == ours:  # 這段時間使用者自己複製了別的東西就不還原
-            clip.restore(old)
+        try:
+            time.sleep(0.05)
+            keyboard.send("ctrl+v")  # 判斷可能有誤，照樣送出貼上；真的沒有輸入框時不會有作用
+        finally:
+            if not keep:
+                time.sleep(0.5)  # 等目標程式讀完剪貼簿再還原
+                if clip.sequence() == ours:  # 這段時間使用者自己複製了別的東西就不還原
+                    clip.restore(old)
 
     def watch_edits(self, pasted, session):
         """貼上後觀察使用者有沒有改字，改了就把正確寫法加入詞庫（詳見 learn.py）。"""

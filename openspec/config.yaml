@@ -1,0 +1,19 @@
+schema: spec-driven
+
+context: |
+  Language: 繁體中文
+  All artifacts must be written in 繁體中文.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Saydown：全本機的 Windows 語音輸入工具（Python 3.12）。按住右 Alt 說話，
+  faster-whisper 辨識、Ollama 修稿，貼到游標位置。PyInstaller＋Inno Setup 打包成 GPU 版與 CPU 版安裝檔。
+  使用者是國小老師，介面不寫操作說明，提示文字要讓不熟電腦的人看得懂。
+  全本機：語音和文字都不上雲。這是公開 repo：計畫裡不能出現使用者的語音內容、歷史紀錄、詞庫或任何個資。
+  已做過的決定記在使用者本機的交接檔，計畫若和那些決定衝突要明白寫出來。
+
+rules:
+  proposal:
+    - 區分已重現的問題、讀程式確認的問題、和推測。
+    - 寫清楚會不會改變使用者習慣、要不要改設定檔或歷史紀錄格式、本次是否包含實作。
+  tasks:
+    - 每項任務要有可驗證的結果；沒做的不勾，做了但沒實測的標「沒驗到」。

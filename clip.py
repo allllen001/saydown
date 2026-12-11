@@ -112,24 +112,36 @@ def restore(items):
 def _mark_private():
     zero = (0).to_bytes(4, "little")
     for fmt, data in ((EXCLUDE_HISTORY, b""), (NO_HISTORY, zero), (NO_CLOUD, zero)):
-        handle = _alloc(data)
+        try:
+            handle = _alloc(data)
+        except MemoryError:
+            continue  # 只是「不進 Win+V 歷史」的標記，放不進去不影響文字本身
         if not user32.SetClipboardData(fmt, handle):
             kernel32.GlobalFree(handle)
 
 
-def set_text(text):
-    """寫入文字，並標記成不進 Win+V 歷史、不上傳雲端剪貼簿。"""
-    if not _open():
-        raise OSError("剪貼簿被其他程式占用")
-    try:
-        user32.EmptyClipboard()
-        handle = _alloc((text + "\0").encode("utf-16-le"))
-        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+def set_text(text, attempts=3):
+    """寫入文字，並標記成不進 Win+V 歷史、不上傳雲端剪貼簿。
+
+    剪貼簿偶爾剛好被別的程式拿去用（剪貼簿管理工具、遠端桌面等），寫入會失敗；
+    稍等一下再試，幾次都不行才放棄。
+    """
+    data = (text + "\0").encode("utf-16-le")
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(0.15)
+        if not _open():
+            continue
+        try:
+            user32.EmptyClipboard()
+            handle = _alloc(data)
+            if user32.SetClipboardData(CF_UNICODETEXT, handle):
+                _mark_private()
+                return
             kernel32.GlobalFree(handle)
-            raise OSError("無法寫入剪貼簿")
-        _mark_private()
-    finally:
-        user32.CloseClipboard()
+        finally:
+            user32.CloseClipboard()
+    raise OSError("剪貼簿被其他程式占用，無法寫入")
 
 
 def get_text():

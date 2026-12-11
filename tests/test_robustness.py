@@ -1,0 +1,102 @@
+"""出錯時不能讓說的話不見：剪貼簿被占用、放開按鍵的訊號遺失、設定檔打錯。"""
+
+import types
+
+import keyboard
+import pytest
+
+import clip
+import voice_input as vi
+
+
+class FakeUser32:
+    """SetClipboardData 前幾次失敗（剪貼簿剛好被別的程式拿去用）。"""
+
+    def __init__(self, fail_times):
+        self.fail_times = fail_times
+        self.calls = 0
+        self.opened = 0
+
+    def OpenClipboard(self, _):
+        self.opened += 1
+        return True
+
+    def EmptyClipboard(self):
+        return True
+
+    def CloseClipboard(self):
+        return True
+
+    def SetClipboardData(self, fmt, handle):
+        if fmt == clip.CF_UNICODETEXT:
+            self.calls += 1
+            if self.calls <= self.fail_times:
+                return None
+        return handle
+
+
+def test_set_text_retries(monkeypatch):
+    fake = FakeUser32(fail_times=1)
+    monkeypatch.setattr(clip, "user32", fake)
+    monkeypatch.setattr(clip.time, "sleep", lambda _: None)
+    clip.set_text("你好")
+    assert fake.calls == 2
+
+
+def test_set_text_gives_up_with_oserror(monkeypatch):
+    monkeypatch.setattr(clip, "user32", FakeUser32(fail_times=99))
+    monkeypatch.setattr(clip.time, "sleep", lambda _: None)
+    with pytest.raises(OSError):
+        clip.set_text("你好")
+
+
+def key_state(**kw):
+    me = types.SimpleNamespace(
+        cfg={"hotkeys": {"right alt": "cleanup"}}, keys_down=set(), key_seen={},
+        active_mode=None, active_key=None, locked=False, press_time=0.0, events=[],
+    )
+    me.__dict__.update(kw)
+    me.polishing = lambda: True
+    me.start_recording = lambda mode, key: me.events.append(("start", mode))
+    me.stop_recording = lambda cancel=False: me.events.append(("stop", cancel))
+    me.refresh_label = lambda: None
+    return me
+
+
+def press(me, kind):
+    return vi.VoiceInput.on_key(me, types.SimpleNamespace(name="right alt", event_type=kind))
+
+
+def test_lost_key_up_next_press_sends(monkeypatch):
+    # 按住說話時放開的訊號遺失（例如按著時鎖定螢幕）：再按一次要能送出，不能一直錄到 9 分鐘
+    me = key_state(active_mode="cleanup", active_key="right alt", keys_down={"right alt"},
+                   key_seen={"right alt": 100.0})
+    monkeypatch.setattr(vi.time, "time", lambda: 105.0)
+    press(me, keyboard.KEY_DOWN)
+    assert me.events == [("stop", False)]
+
+
+def test_key_repeat_is_ignored(monkeypatch):
+    me = key_state(active_mode="cleanup", active_key="right alt", keys_down={"right alt"},
+                   key_seen={"right alt": 100.0})
+    monkeypatch.setattr(vi.time, "time", lambda: 100.03)
+    press(me, keyboard.KEY_DOWN)
+    assert me.events == []
+
+
+def test_hands_free_second_press_sends(monkeypatch):
+    me = key_state(active_mode="cleanup", active_key="right alt", locked=True)
+    monkeypatch.setattr(vi.time, "time", lambda: 200.0)
+    press(me, keyboard.KEY_DOWN)
+    assert me.events == [("stop", False)]
+
+
+def test_llm_notice_once_when_ollama_goes_away():
+    me = types.SimpleNamespace(llm_ok=True, llm_notice=False)
+    vi.VoiceInput.set_llm_ok(me, False)
+    assert me.llm_notice is True  # 下一句要在浮動列說「未修稿」和原因
+    me.llm_notice = False
+    vi.VoiceInput.set_llm_ok(me, False)
+    assert me.llm_notice is False  # 一直連不上就不再重複說
+    vi.VoiceInput.set_llm_ok(me, True)
+    assert me.llm_notice is False

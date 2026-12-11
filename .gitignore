@@ -5,6 +5,10 @@ history.db
 *.log
 heartbeat
 HANDOFF.md
+docs/qa/
+
+# Claude 的暫存工作區
+.claude/worktrees/
 
 # 第三方程式拆解的參考資料，不可散布
 typeless-參考/

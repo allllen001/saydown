@@ -15,6 +15,10 @@ import voice_input as vi
     ("我們。嗯，下週見", "我們。下週見"),
     ("version 3.5 很好用", "version 3.5很好用"),  # 數字和中文之間不留空白，小數點不動
     ("價格是1,200元", "價格是1,200元"),  # 數字裡的逗號不換成全形
+    ("恩慈今天請假", "恩慈今天請假"),  # 恩、欸開頭的詞不能被當成語助詞刪掉第一個字
+    ("謝謝恩師", "謝謝恩師"),
+    ("好。恩，那就這樣", "好。那就這樣"),
+    ("欸，你看", "你看"),
 ])
 def test_strip_fillers(raw, expected):
     assert vi.strip_fillers(raw) == expected
@@ -134,6 +138,7 @@ def recognize(segments, dictionary=()):
 
     me = types.SimpleNamespace(model=FakeModel(segments), cfg={"dictionary": list(dictionary)}, cc=OpenCC("s2twp"))
     me.whisper_prompt = types.MethodType(vi.VoiceInput.whisper_prompt, me)
+    me.to_traditional = types.MethodType(vi.VoiceInput.to_traditional, me)
     return vi.VoiceInput.recognize(me, vi.np.zeros(16000, vi.np.float32))
 
 
@@ -153,3 +158,30 @@ def test_whisper_prompt_keeps_newest_words():
     prompt = vi.VoiceInput.whisper_prompt(me)
     assert "詞199" in prompt and "詞000" not in prompt
     assert len(prompt) <= vi.WHISPER_PROMPT_TOKENS
+
+def test_recognize_keeps_dictionary_spelling():
+    # OpenCC 會把「平台」改成「平臺」，詞庫裡的寫法要保留
+    out = recognize([seg("学生可以用均一教育平台练习")], dictionary=["均一教育平台"])
+    assert out == "學生可以用均一教育平台練習"
+    assert recognize([seg("这个平台很好用")]) == "這個平臺很好用"  # 不在詞庫的照 OpenCC
+
+
+def test_keep_dictionary_words_longest_first():
+    from opencc import OpenCC
+
+    cc = OpenCC("s2twp")
+    text = cc.convert("均一教育平台和平台")
+    assert vi.keep_dictionary_words(text, cc, ["平台", "均一教育平台"]) == "均一教育平台和平台"
+
+
+@pytest.mark.parametrize("value, expected", [(5, 5.0), ("7", 7.0), ("abc", 540), (None, 540), (-3, 540), ("nan", 540)])
+def test_number_setting(value, expected):
+    assert vi.number({"max_seconds": value}, "max_seconds", 540) == expected
+
+
+def test_load_config_rejects_non_object(tmp_path, monkeypatch):
+    bad = tmp_path / "config.json"
+    bad.write_text("[1, 2]", encoding="utf-8")
+    monkeypatch.setattr(vi, "CONFIG_PATH", bad)
+    with pytest.raises(ValueError):
+        vi.load_config()

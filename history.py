@@ -402,7 +402,6 @@ def open_import(parent, on_added):
 
 def open_dictionary(parent):
     import tkinter as tk
-    from tkinter import ttk
 
     import glass
 

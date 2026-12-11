@@ -52,6 +52,61 @@ def scale(widget):
     return widget.winfo_fpixels("1i") / 96
 
 
+class _Point(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _Rect(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", _Rect), ("rcWork", _Rect), ("dwFlags", ctypes.c_ulong)]
+
+
+def work_area(x=None, y=None):
+    """(左, 上, 右, 下)：某一點所在螢幕扣掉工作列的範圍；沒給點就用滑鼠所在的螢幕。"""
+    try:
+        user32 = ctypes.windll.user32
+        if x is None or y is None:
+            pt = _Point()
+            user32.GetCursorPos(ctypes.byref(pt))
+            x, y = pt.x, pt.y
+        user32.MonitorFromPoint.restype = ctypes.c_void_p
+        monitor = user32.MonitorFromPoint(_Point(int(x), int(y)), 2)  # 2＝最近的螢幕
+        info = _MonitorInfo(cbSize=ctypes.sizeof(_MonitorInfo))
+        if user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+            r = info.rcWork
+            return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return 0, 0, 1366, 728
+
+
+def fit(win, width, height, x=None, y=None, near=None):
+    """照指定大小開視窗，但不超出螢幕：筆電 1366×768、或縮放 150% 以上時縮小並拉回畫面裡。
+
+    near：跟著某個視窗開（詞庫、統計跟著歷史紀錄），預設開在滑鼠所在的螢幕正中間。
+    回傳實際的 (寬, 高)，呼叫端用來設定 minsize。
+    """
+    sc = scale(win)
+    if near is not None:
+        near.update_idletasks()
+        left, top, right, bottom = work_area(near.winfo_rootx(), near.winfo_rooty())
+    else:
+        left, top, right, bottom = work_area()
+    frame_w, frame_h = int(16 * sc), int(40 * sc)  # 視窗邊框與標題列
+    w = max(1, min(int(width), right - left - frame_w))
+    h = max(1, min(int(height), bottom - top - frame_h))
+    if x is None or y is None:
+        x = left + (right - left - w - frame_w) // 2
+        y = top + (bottom - top - h - frame_h) // 2
+    x = max(left, min(int(x), right - w - frame_w))
+    y = max(top, min(int(y), bottom - h - frame_h))
+    win.geometry(f"{w}x{h}+{x}+{y}")
+    return w, h
+
+
 def apply(win):
     """把 Tk／Toplevel 視窗變成白色毛玻璃。"""
     win.configure(bg=KEY)
@@ -243,6 +298,36 @@ class Button(tk.Canvas):
         self._show(1 if inside else 0)
         if inside and self.command:
             self.command()
+
+
+def scroll_page(root, bg=KEY):
+    """可以上下捲動的整頁內容：視窗比內容矮時（筆電、縮放 125% 以上）右邊出現細捲軸，滾輪也能捲。
+
+    回傳要放內容的 Frame；內容放得下時看起來和直接放在視窗上一樣。
+    """
+    canvas = tk.Canvas(root, bg=bg, highlightthickness=0, bd=0)
+    bar = Scrollbar(root, command=canvas.yview, bg=bg)
+    canvas.configure(yscrollcommand=bar.set)
+    bar.pack(side="right", fill="y", padx=(0, 4))
+    canvas.pack(side="left", fill="both", expand=True)
+    page = tk.Frame(canvas, bg=bg)
+    item = canvas.create_window(0, 0, window=page, anchor="nw")
+
+    def layout(_=None):
+        canvas.itemconfigure(item, width=canvas.winfo_width())
+        # 內容比視窗矮時把內容拉到和視窗一樣高，下方可伸展的卡片才會填滿
+        need, room = page.winfo_reqheight(), canvas.winfo_height()
+        canvas.itemconfigure(item, height=room if need < room else 0)  # 0＝照內容本身的高度
+        canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), max(need, room)))
+
+    def wheel(e):
+        if canvas.yview() != (0.0, 1.0) and e.widget.winfo_class() != "Treeview":  # 清單自己會捲
+            canvas.yview_scroll(int(-e.delta / 120), "units")
+
+    page.bind("<Configure>", lambda e: layout())
+    canvas.bind("<Configure>", layout)
+    root.bind_all("<MouseWheel>", wheel, add="+")
+    return page
 
 
 class Scrollbar(tk.Canvas):

@@ -96,14 +96,14 @@ def run_window():
     root = tk.Tk()
     root.title("Saydown・設定")
     sc = glass.scale(root)
-    tall = min(int(900 * sc), root.winfo_screenheight() - int(80 * sc))  # 筆電螢幕矮，不要超出畫面
-    root.geometry(f"{int(560 * sc)}x{tall}")
-    root.minsize(int(520 * sc), min(int(760 * sc), tall))
+    w, tall = glass.fit(root, 560 * sc, 900 * sc)  # 筆電螢幕矮、縮放大時縮小，不要超出畫面
+    root.minsize(min(int(520 * sc), w), min(int(760 * sc), tall))
     glass.apply(root)
     glass.style(root)
     BG, PANEL, INK, MUTED, ACCENT, FONT = glass.KEY, glass.CARD, glass.INK, glass.MUTED, glass.ACCENT, glass.FONT
 
-    head = tk.Frame(root, bg=BG)
+    page = glass.scroll_page(root)  # 視窗太矮時可以捲動，下面的設定才不會被切掉
+    head = tk.Frame(page, bg=BG)
     head.pack(fill="x", padx=22, pady=(16, 2))
     tk.Label(head, text="設定", bg=BG, fg=INK, font=glass.TITLE).pack(side="left")
     status = tk.Label(head, bg=BG, fg=ACCENT, font=glass.FONT_BOLD)
@@ -113,13 +113,13 @@ def run_window():
         try:
             update(**fields)
             status.config(text="已儲存", fg=ACCENT)
-        except OSError as e:
-            status.config(text=f"儲存失敗：{e}", fg=glass.DANGER)
+        except OSError:
+            status.config(text="儲存失敗，請再試一次", fg=glass.DANGER)
         root.after(1500, lambda: status.config(text=""))
 
     def card(title, expand=False):
-        glass.section(root, title).pack(fill="x", padx=24, pady=(12, 4))
-        c = glass.Card(root, expand=expand)
+        glass.section(page, title).pack(fill="x", padx=24, pady=(12, 4))
+        c = glass.Card(page, expand=expand)
         c.pack(fill="both" if expand else "x", expand=expand, padx=14)
         return c.body
 
@@ -145,6 +145,8 @@ def run_window():
         if formal_key and formal_key != main_key:
             hotkeys.pop(formal_key, None)
             hotkeys[formal_key] = "formal"
+        elif formal_key:  # 和說話鍵同一個鍵不能用：畫面改回「不使用」，不要看起來設好了其實沒有
+            formal_var.set("不使用")
         saved(hotkeys=hotkeys)
 
     line = row(keys, "說話鍵")
@@ -234,8 +236,10 @@ def run_window():
         try:
             value = max(1, min(3650, int(days.get())))
         except ValueError:
-            return
-        saved(history_keep_days=value)
+            value = load().get("history_keep_days", 30)  # 打的不是數字：改回原本的天數
+        days.set(str(value))  # 超出範圍時顯示實際存下的天數
+        if value != load().get("history_keep_days", 30):
+            saved(history_keep_days=value)
 
     field, spin = glass.entry(line, days, width=5)
     field.pack(side="left")
@@ -244,13 +248,13 @@ def run_window():
     tk.Label(line, text="天", bg=PANEL, fg=MUTED, font=FONT).pack(side="left", padx=6)
 
     # ---- 依程式切換語氣 ----
-    tones = card("依程式切換語氣", expand=True)
+    tones = card("依程式切換語氣")  # 不伸展：整頁可以捲動，高度跟著內容
     tone_names = dict(TONES)
-    tree = ttk.Treeview(tones, columns=("app", "tone"), show="headings", height=5, selectmode="browse")
+    tree = ttk.Treeview(tones, columns=("app", "tone"), show="headings", height=4, selectmode="browse")
     tree.heading("app", text="程式", anchor="w")
     tree.heading("tone", text="語氣", anchor="w")
-    tree.column("app", width=260, anchor="w")
-    tree.column("tone", width=100, anchor="w")
+    tree.column("app", width=int(260 * sc), anchor="w")
+    tree.column("tone", width=int(100 * sc), anchor="w")
 
     def refresh_tones():
         tree.delete(*tree.get_children())
@@ -298,8 +302,17 @@ def run_window():
     entry.bind("<Return>", add_tone)
     refresh_tones()
 
-    tk.Frame(root, bg=BG, height=int(14 * sc)).pack(fill="x")
-    root.bind("<Escape>", lambda e: root.destroy())
+    tk.Frame(page, bg=BG, height=int(14 * sc)).pack(fill="x")
+    def close(*_):
+        save_days()  # 改了保留天數直接關視窗或按 Esc，也要存起來
+        root.destroy()
+
+    # 視窗高度配合內容：螢幕放得下就全部顯示不必捲動，放不下（筆電、縮放大）才出現捲軸
+    root.update_idletasks()
+    w, tall = glass.fit(root, 560 * sc, page.winfo_reqheight())
+    root.minsize(min(int(520 * sc), w), min(int(600 * sc), tall))
+    root.protocol("WM_DELETE_WINDOW", close)
+    root.bind("<Escape>", close)
     root.mainloop()
 
 

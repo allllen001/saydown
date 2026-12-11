@@ -187,10 +187,7 @@ class Overlay:
         self.gap = int(10 * s)
         self.W = self.bmax + 2 * self.m
         self.H = self.bh + self.gap + self.ph + 2 * self.m
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        # 狀態列底部和改版前一樣在螢幕底往上 90 單位
-        self.x = (sw - self.W) // 2
-        self.y = sh - int(90 * s) - (self.H - self.m)
+        self._place()
         root.geometry(f"{self.W}x{self.H}+{self.x}+{self.y}")
 
         self.f_label = font("msjhbd.ttc", int(14 * s))
@@ -211,6 +208,12 @@ class Overlay:
         self._init_surface()
         self._tick()
         root.mainloop()
+
+    def _place(self):
+        """主螢幕底部中央，狀態列底部在螢幕底往上 90 單位。"""
+        sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # 主螢幕目前的解析度
+        self.x = (sw - self.W) // 2
+        self.y = sh - int(90 * self.s) - (self.H - self.m)
 
     def _init_surface(self):
         """建立一塊和視窗一樣大的 32 位元點陣圖，之後每格畫面都寫進這裡再貼到螢幕。"""
@@ -254,13 +257,22 @@ class Overlay:
 
     def _tick(self):
         try:
-            while True:
-                state, label, seconds = self.cmds.get_nowait()
-                self._set(state, label, seconds)
-        except queue.Empty:
-            pass
-        if self.hide_at and time.time() >= self.hide_at:
-            self._set("hidden", "", None)
+            self._step()
+        finally:  # 不管這一格出了什麼錯都要排下一格，不然浮動列從此不再出現
+            self.root.after(16 if self.closing else 33, self._tick)
+
+    def _step(self):
+        try:
+            try:
+                while True:
+                    state, label, seconds = self.cmds.get_nowait()
+                    self._set(state, label, seconds)
+            except queue.Empty:
+                pass
+            if self.hide_at and time.time() >= self.hide_at:
+                self._set("hidden", "", None)
+        except Exception:
+            self._report()
         try:
             if self.closing:
                 t = (time.time() - self.closing[0]) / FADE
@@ -278,12 +290,15 @@ class Overlay:
                     threading.Thread(target=self._grab_backdrop, daemon=True).start()
                 self.last_frame = self._draw()
                 self._present(self.last_frame, ease((time.time() - self.shown_at) / FADE))
-        except Exception:  # 畫面出錯不能讓 Tk 迴圈停掉，下一格再試；同樣的錯只印一次
-            err = traceback.format_exc()
-            if err != getattr(self, "last_error", None):
-                self.last_error = err
-                print(err, flush=True)
-        self.root.after(16 if self.closing else 33, self._tick)
+        except Exception:  # 畫面出錯不能讓 Tk 迴圈停掉，下一格再試
+            self._report()
+
+    def _report(self):
+        """同樣的錯只印一次。"""
+        err = traceback.format_exc()
+        if err != getattr(self, "last_error", None):
+            self.last_error = err
+            print(err, flush=True)
 
     def _set(self, state, label, seconds):
         if state == "relabel":
@@ -307,6 +322,8 @@ class Overlay:
                 self.closing = (time.time(), self.last_frame)
         elif was_hidden or self.closing:
             self.closing = None
+            if was_hidden:
+                self._place()  # 換了解析度或主螢幕（例如接上投影機）後，位置要跟著重算
             self.shown_at = time.time()
             self._grab_backdrop()  # 視窗還沒顯示，擷取到的一定是乾淨的背景
             self.last_frame = self._draw()

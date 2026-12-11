@@ -134,11 +134,16 @@ def open_stats(parent):
 
     import glass
 
+    old = getattr(parent, "_stats_win", None)
+    if old is not None and old.winfo_exists():  # 已經開著就叫到前面，不要開第二個
+        old.lift()
+        return
     db = connect()
-    win = tk.Toplevel(parent)
+    win = parent._stats_win = tk.Toplevel(parent)
     win.title("Saydown・統計")
+    win.bind("<Destroy>", lambda e: db.close() if e.widget is win else None)
     sc = glass.scale(win)
-    win.geometry(f"{int(560 * sc)}x{int(600 * sc)}+{parent.winfo_rootx() + int(80 * sc)}+{parent.winfo_rooty() + int(40 * sc)}")
+    glass.fit(win, 560 * sc, 600 * sc, parent.winfo_rootx() + int(80 * sc), parent.winfo_rooty() + int(40 * sc), near=parent)
     win.transient(parent)
     glass.apply(win)
     BG, PANEL, INK, MUTED = glass.KEY, glass.CARD, glass.INK, glass.MUTED
@@ -287,7 +292,7 @@ def open_import(parent, on_added):
     win = tk.Toplevel(parent)
     win.title("Saydown・匯入詞庫")
     sc = glass.scale(win)
-    win.geometry(f"{int(460 * sc)}x{int(620 * sc)}+{parent.winfo_rootx() + int(30 * sc)}+{parent.winfo_rooty()}")
+    glass.fit(win, 460 * sc, 620 * sc, parent.winfo_rootx() + int(30 * sc), parent.winfo_rooty(), near=parent)
     win.transient(parent)
     glass.apply(win)
     BG, PANEL = glass.KEY, glass.CARD
@@ -361,7 +366,7 @@ def open_import(parent, on_added):
                                          lambda: cancelled["value"])
             events.put(("done", result))
         except Exception as exc:
-            events.put(("error", f"分析失敗：{exc}"))
+            events.put(("error", "分析失敗：" + (str(exc) if isinstance(exc, OSError) else "這份文件讀不出來")))
 
     def poll():
         if not win.winfo_exists():
@@ -405,13 +410,17 @@ def open_dictionary(parent):
 
     import glass
 
+    old = getattr(parent, "_dict_win", None)
+    if old is not None and old[0].winfo_exists():  # 已經開著就叫到前面，不要開第二個
+        old[0].lift()
+        return old[1]
     win = tk.Toplevel(parent)
     win.title("Saydown・詞庫")
     sc = glass.scale(win)
     win.update_idletasks()
     x = parent.winfo_rootx() + parent.winfo_width() - int(400 * sc)
     y = parent.winfo_rooty() + int(60 * sc)
-    win.geometry(f"{int(380 * sc)}x{int(500 * sc)}+{max(x, 0)}+{y}")
+    glass.fit(win, 380 * sc, 500 * sc, x, y, near=parent)
     win.transient(parent)
     glass.apply(win)
     BG, PANEL = glass.KEY, glass.CARD
@@ -433,7 +442,8 @@ def open_dictionary(parent):
 
     bottom = tk.Frame(body, bg=PANEL)
     bottom.pack(fill="x", side="bottom", pady=(10, 0))
-    box = tk.Listbox(body, font=font, activestyle="none", relief="flat", bd=0, highlightthickness=0,
+    # exportselection=False：在輸入框反白文字時，清單選的詞才不會被取消（不然「刪除這個詞」會沒反應）
+    box = tk.Listbox(body, font=font, activestyle="none", relief="flat", bd=0, highlightthickness=0, exportselection=False,
                      bg=PANEL, fg=glass.INK, selectbackground=glass.ACCENT_SOFT, selectforeground=glass.INK)
     scroll = glass.Scrollbar(body, command=box.yview)
     box.configure(yscrollcommand=scroll.set)
@@ -470,6 +480,14 @@ def open_dictionary(parent):
                 word.set("")
                 refresh()
                 box.see("end")
+            elif new:  # 已經有這個詞：清空輸入框，把清單捲到那個詞
+                word.set("")
+                words = list(box.get(0, "end"))
+                if new in words:
+                    i = words.index(new)
+                    box.selection_clear(0, "end")
+                    box.selection_set(i)
+                    box.see(i)
             return
         if not new:
             return
@@ -519,6 +537,7 @@ def open_dictionary(parent):
     win.bind("<Escape>", escape)
     refresh()
     entry.focus_set()
+    parent._dict_win = (win, refresh)
     return refresh
 
 
@@ -533,8 +552,8 @@ def run_window():
     root = tk.Tk()
     root.title("Saydown・歷史紀錄")
     sc = glass.scale(root)
-    root.geometry(f"{int(1040 * sc)}x{int(640 * sc)}")
-    root.minsize(int(780 * sc), int(480 * sc))
+    w, h = glass.fit(root, 1040 * sc, 640 * sc)
+    root.minsize(min(int(780 * sc), w), min(int(480 * sc), h))
     glass.apply(root)
     glass.style(root)
     BG, PANEL, INK, MUTED, ACCENT, FONT = glass.KEY, glass.CARD, glass.INK, glass.MUTED, glass.ACCENT, glass.FONT
@@ -571,12 +590,12 @@ def run_window():
         ("text", "結果", 300, True),
     ):
         tree.heading(col, text=title, anchor="w")
-        tree.column(col, width=width, stretch=stretch, anchor="w")
+        tree.column(col, width=int(width * sc), stretch=stretch, anchor="w")
     scroll = glass.Scrollbar(left, command=tree.yview)
     tree.configure(yscrollcommand=scroll.set)
     scroll.pack(side="right", fill="y")  # 先放捲軸，清單太寬時才不會被擠掉
     tree.pack(side="left", fill="both", expand=True)
-    body.add(left_card, minsize=int(420 * sc), width=int(580 * sc))
+    body.add(left_card, minsize=int(420 * sc), width=min(int(580 * sc), int(w * 0.56)))
 
     # 右：細節
     right_card = glass.Card(body, expand=True)
@@ -593,15 +612,16 @@ def run_window():
         field.pack(fill="both", expand=True)
         return field, box
 
-    _, result_box = section("結果")
-    raw_field, raw_box = section("原始辨識")
-    sel_label = glass.section(right, "選取的原文", bg=PANEL)
-    sel_field, sel_box = glass.text_box(right, height=3)
-
+    # 按鈕先放：視窗矮的時候（筆電、高縮放）被擠掉的是文字框，不是按鈕
     buttons = tk.Frame(right, bg=PANEL)
     buttons.pack(fill="x", side="bottom", pady=(8, 0))
     status = tk.Label(right, bg=PANEL, fg=ACCENT, font=FONT, anchor="w")
     status.pack(fill="x", side="bottom", pady=(8, 0))
+
+    _, result_box = section("結果")
+    raw_field, raw_box = section("原始辨識")
+    sel_label = glass.section(right, "選取的原文", bg=PANEL)
+    sel_field, sel_box = glass.text_box(right, height=3)
 
     rows = {}
     shown = {"id": None}
@@ -623,6 +643,9 @@ def run_window():
         args = ()
         if q:
             sql += " WHERE raw_text LIKE ? OR result_text LIKE ? OR selected_text LIKE ?"
+            # % 和 _ 在 LIKE 裡是萬用字元，搜尋「100%」時要當成一般文字
+            q = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            sql = sql.replace("LIKE ?", "LIKE ? ESCAPE '\\'")
             args = (f"%{q}%",) * 3
         sql += " ORDER BY created_at DESC LIMIT 500"
         db.row_factory = sqlite3.Row
@@ -685,6 +708,7 @@ def run_window():
         return rows.get(sel[0]) if sel else None
 
     def copy(field):
+        save_edit()  # 剛改過結果、還沒離開文字框就按複製：先存，複製到的才是改好的
         r = current()
         if r is None:
             return
@@ -757,7 +781,7 @@ def run_window():
                     if dictionary["refresh"]:
                         dictionary["refresh"]()
 
-                root.after(0, done)
+                pending.append(done)  # Tk 只能在主執行緒操作，交給 poll() 執行
 
         threading.Thread(target=learn_words, daemon=True).start()
 
@@ -774,9 +798,12 @@ def run_window():
     result_box.bind("<FocusOut>", save_edit, add="+")
 
     last_id = {"value": None}
+    pending = []  # 背景學詞完成後要在主執行緒做的事
 
     def poll():
         """Saydown寫入新紀錄時自動更新清單，視窗開著也會看到最新一筆。"""
+        while pending:
+            pending.pop(0)()
         try:
             newest = db.execute("SELECT MAX(id) FROM history").fetchone()[0]
         except sqlite3.Error:
@@ -791,7 +818,12 @@ def run_window():
     tree.bind("<Double-1>", lambda e: copy("result_text"))
     root.bind("<Control-c>", lambda e: copy("result_text") if root.focus_get() in (tree, None) else None)
     query.trace_add("write", load)
-    root.bind("<Escape>", lambda e: root.destroy())
+    def close(*_):
+        save_edit()  # 改到一半按 Esc 或關閉視窗，改的內容不能不見
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", close)
+    root.bind("<Escape>", close)
     load()
     poll()
     entry.focus_set()

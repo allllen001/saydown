@@ -1856,6 +1856,10 @@ class VoiceInput:
                 if text is None or len(text) > learn.MAX_TEXT:
                     why = "讀不到文字"
                     break
+                if learn.replaced(before, pasted, text):
+                    # 送出後輸入框變空白：以送出前最後讀到的內容判斷有沒有改字，不然改好的名字全部漏掉
+                    why = "送出訊息"
+                    break
                 last = text
             edited = learn.edited_segment(before, pasted, last)
             if not edited:

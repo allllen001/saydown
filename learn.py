@@ -16,7 +16,7 @@ import requests
 MAX_TEXT = 20000  # 讀不到游標位置、只能讀整個輸入框時，太長就不觀察，避免每次讀取都很慢
 NEAR = 3000  # 讀游標前後各幾個字：長文件（論文、Word）也只讀這一小段，貼上的那段一定在裡面
 WATCH_SECONDS = 300
-POLL_SECONDS = 1.5
+POLL_SECONDS = 0.5  # 改完字馬上按 Enter 送出也要讀得到送出前的內容
 
 _local = threading.local()
 
@@ -143,6 +143,15 @@ def edited_segment(before, pasted, after):
         return None
     segment = after[lo:hi]
     return segment if segment != pasted else None
+
+
+def replaced(before, pasted, after):
+    """輸入框被清空或整個換成別的內容：聊天程式（Claude、LINE）按 Enter 送出訊息後就是這樣。"""
+    a = norm(after).strip()
+    if len(a) < len(norm(pasted).strip()) / 2:
+        return True
+    # quick_ratio 只比字的組成，長文件每 0.5 秒算一次也很快；差這麼多一定不是在改同一段
+    return difflib.SequenceMatcher(None, norm(before), a, autojunk=False).quick_ratio() < 0.5
 
 
 def looks_like_correction(original, edited):

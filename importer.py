@@ -28,6 +28,10 @@ COMMON_ENGLISH = {"the", "and", "of", "to", "in", "for", "on", "with", "a", "an"
                   "vol", "no", "doi", "http", "https", "www", "com", "org", "edu", "tw", "p"}
 
 
+class ModelUnavailable(Exception):
+    pass
+
+
 def extract_text(path):
     path = str(path)
     low = path.lower()
@@ -36,14 +40,29 @@ def extract_text(path):
             root = ElementTree.fromstring(z.read("word/document.xml"))
         paras = []
         for p in root.iter(W + "p"):
-            paras.append("".join(t.text or "" for t in p.iter(W + "t")))
+            # 段落裡的換行（Shift+Enter）和定位字元也要隔開，不然前後兩個詞會黏成一個
+            parts = [(e.text or "") if e.tag == W + "t" else "\n" if e.tag in (W + "br", W + "cr") else "\t"
+                     for e in p.iter() if e.tag in (W + "t", W + "br", W + "cr", W + "tab")]
+            paras.append("".join(parts))
         return "\n".join(x for x in paras if x.strip())
     if low.endswith(".pdf"):
         from pypdf import PdfReader
 
         return "\n".join(page.extract_text() or "" for page in PdfReader(path).pages)
-    with open(path, encoding="utf-8", errors="ignore") as f:
-        return f.read()
+    with open(path, "rb") as f:
+        return decode(f.read())
+
+
+def decode(data):
+    """純文字檔：UTF-8、有 BOM 的 UTF-16，或舊版記事本常見的 Big5（cp950）。"""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    for enc in ("utf-8-sig", "cp950"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return data.decode("utf-8", errors="ignore")
 
 
 def chunks(text):
@@ -85,18 +104,25 @@ def english_terms(text):
 
 
 def candidates(text, cfg, progress=None, cancelled=lambda: False):
-    """回傳 [(詞, 出現次數)]，次數多的在前；已在詞庫的不列。progress(完成塊數, 總塊數)。"""
+    """回傳 [(詞, 出現次數)]，次數多的在前；已在詞庫的不列。progress(完成塊數, 總塊數)。
+
+    修稿模型一塊都沒回應（Ollama 沒開、模型沒下載）時丟 ModelUnavailable，畫面要告訴使用者，
+    不然只會看到幾個英文詞、以為文件裡沒有別的詞。
+    """
     pieces = list(chunks(text))
     picked = set()
+    failed = 0
     for i, piece in enumerate(pieces):
         if cancelled():
             break
         try:
             picked.update(ask_model(piece, cfg))
-        except requests.RequestException:
-            pass  # 某一塊失敗就略過，不影響其他塊
+        except (requests.RequestException, KeyError, ValueError):
+            failed += 1  # 某一塊失敗就略過，不影響其他塊
         if progress:
             progress(i + 1, len(pieces))
+    if pieces and failed == len(pieces):
+        raise ModelUnavailable("修稿模型沒有回應，請確認 Ollama 有開啟")
     picked.update(english_terms(text))
     known = {w.lower() for w in cfg.get("dictionary", [])}
     result = []

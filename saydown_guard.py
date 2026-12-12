@@ -55,6 +55,21 @@ def heartbeat_age():
         return float("inf")
 
 
+RESUME_GAP = 30  # 一輪檢查實際隔了這麼多秒以上，表示電腦剛從睡眠醒來
+
+
+def is_hung(now, started, woke, age):
+    """主程式是不是卡住了：啟動寬限期過了、剛睡醒的寬限期也過了，心跳還是太舊。
+
+    電腦睡眠時主程式也停著沒寫心跳，醒來那一刻心跳一定很舊；不給寬限會把正常的 Saydown 砍掉重開。
+    """
+    if now - started <= STARTUP_GRACE:
+        return False
+    if woke is not None and now - woke <= STALE_SECONDS:
+        return False
+    return age > STALE_SECONDS
+
+
 def main():
     single_instance()
     restarts = []
@@ -64,16 +79,30 @@ def main():
         except OSError:
             pass
         started = time.time()
-        proc = subprocess.Popen(MAIN_CMD, cwd=BASE)
-        log.info("守護：啟動 Saydown（pid %d）", proc.pid)
-        code = None
+        try:
+            proc = subprocess.Popen(MAIN_CMD, cwd=BASE)
+        except OSError:  # 例如防毒暫時鎖住 exe：記下來，照「意外結束」的規則稍後再試
+            log.exception("守護：無法啟動 Saydown")
+            proc, code = None, "無法啟動"
+        else:
+            log.info("守護：啟動 Saydown（pid %d）", proc.pid)
+            code = None
+        woke, last = None, time.time()
         while code is None:
             time.sleep(CHECK_SECONDS)
+            now = time.time()
+            if now - last > CHECK_SECONDS + RESUME_GAP:
+                woke = now
+                log.info("守護：電腦剛從睡眠醒來，暫停檢查心跳 %d 秒", STALE_SECONDS)
+            last = now
             code = proc.poll()
-            if code is None and time.time() - started > STARTUP_GRACE and heartbeat_age() > STALE_SECONDS:
+            if code is None and is_hung(now, started, woke, heartbeat_age()):
                 log.warning("守護：Saydown 超過 %d 秒沒有回應，結束後重開", STALE_SECONDS)
                 kill_tree(proc)
-                proc.wait(timeout=30)
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:  # 結束不掉也不能讓守護自己當掉，照樣重開
+                    log.warning("守護：舊的 Saydown 30 秒內沒有結束")
                 code = "hang"
         if code == 0:
             log.info("守護：Saydown 正常結束，守護一起結束")

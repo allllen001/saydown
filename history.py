@@ -366,7 +366,15 @@ def open_import(parent, on_added):
                                          lambda: cancelled["value"])
             events.put(("done", result))
         except Exception as exc:
-            events.put(("error", "分析失敗：" + (str(exc) if isinstance(exc, OSError) else "這份文件讀不出來")))
+            if isinstance(exc, importer.ModelUnavailable):
+                why = str(exc)
+            elif isinstance(exc, PermissionError):
+                why = "檔案正被其他程式開著，請先關掉再試"
+            elif isinstance(exc, OSError):
+                why = "檔案打不開"
+            else:
+                why = "這份文件讀不出來"
+            events.put(("error", "分析失敗：" + why))
 
     def poll():
         if not win.winfo_exists():

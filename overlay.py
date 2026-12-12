@@ -55,6 +55,34 @@ FONTS = r"C:\Windows\Fonts"
 FADE = 0.14  # 出現／消失的淡入淡出秒數
 
 
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+MONITOR_DEFAULTTOPRIMARY = 1
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+user32.GetForegroundWindow.restype = wintypes.HWND
+
+
+def foreground_monitor():
+    """前景視窗所在螢幕的範圍 (左, 上, 右, 下)；取不到時是主螢幕。"""
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    mon = user32.MonitorFromWindow(user32.GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY)
+    if mon and user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+        r = info.rcMonitor
+        return r.left, r.top, r.right, r.bottom
+    return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+
+def bottom_center(monitor, width, height, margin, scale):
+    """浮動列在這個螢幕的位置：水平置中，狀態列底部在螢幕底往上 90 單位。"""
+    left, top, right, bottom = monitor
+    return left + (right - left - width) // 2, bottom - int(90 * scale) - (height - margin)
+
 class BLENDFUNCTION(ctypes.Structure):
     _fields_ = [
         ("BlendOp", ctypes.c_ubyte),
@@ -210,10 +238,12 @@ class Overlay:
         root.mainloop()
 
     def _place(self):
-        """主螢幕底部中央，狀態列底部在螢幕底往上 90 單位。"""
-        sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # 主螢幕目前的解析度
-        self.x = (sw - self.W) // 2
-        self.y = sh - int(90 * self.s) - (self.H - self.m)
+        """正在打字的那個螢幕（前景視窗所在的螢幕）底部中央，狀態列底部在螢幕底往上 90 單位。
+
+        接兩個螢幕時跟著使用者在用的螢幕走（使用者 12/12 同意）；找不到前景視窗就用主螢幕。
+        螢幕縮放不同時由 Windows 自動放大縮小。
+        """
+        self.x, self.y = bottom_center(foreground_monitor(), self.W, self.H, self.m, self.s)
 
     def _init_surface(self):
         """建立一塊和視窗一樣大的 32 位元點陣圖，之後每格畫面都寫進這裡再貼到螢幕。"""
@@ -336,7 +366,10 @@ class Overlay:
     def _grab_backdrop(self):
         """擷取視窗正下方的畫面並模糊，當作毛玻璃透出來的背景。"""
         try:
-            img = ImageGrab.grab(bbox=(self.x, self.y, self.x + self.W, self.y + self.H))
+            # 浮動列在副螢幕時要擷取整個桌面（預設只擷取主螢幕）；在主螢幕時只擷取主螢幕，比較快
+            off_primary = (self.x < 0 or self.y < 0 or self.x + self.W > user32.GetSystemMetrics(0)
+                           or self.y + self.H > user32.GetSystemMetrics(1))
+            img = ImageGrab.grab(bbox=(self.x, self.y, self.x + self.W, self.y + self.H), all_screens=off_primary)
             small = img.resize((max(1, self.W // 6), max(1, self.H // 6)), Image.BILINEAR)
             small = ImageEnhance.Color(small.filter(ImageFilter.GaussianBlur(2.5))).enhance(1.1)
             self.backdrop = small.resize((self.W, self.H), Image.BICUBIC).convert("RGBA")

@@ -336,7 +336,8 @@ class Scrollbar(tk.Canvas):
     def __init__(self, parent, command, bg=CARD):
         s = scale(parent)
         self.bw = int(10 * s)
-        super().__init__(parent, width=self.bw, bg=bg, highlightthickness=0, bd=0)
+        # height=1：畫布預設高約 265 像素，會把旁邊的清單一起撐高；實際高度由 pack 的 fill="y" 決定
+        super().__init__(parent, width=self.bw, height=1, bg=bg, highlightthickness=0, bd=0)
         self.command, self.back = command, bg
         self.lo, self.hi = 0.0, 1.0
         self.photo, self.drag, self.hover = None, None, False

@@ -91,6 +91,35 @@ def add(mode, app, raw, selected, result, audio_s, asr_s, llm_s, keep_days=30):
     db.close()
 
 
+COLUMNS = ("created_at", "mode", "app", "raw_text", "selected_text", "result_text",
+           "audio_seconds", "asr_seconds", "llm_seconds")
+
+
+def delete_row(db, row_id):
+    """刪掉一筆並回傳它的內容，按「復原」時用 restore_row 放回去。"""
+    db.row_factory = sqlite3.Row
+    row = db.execute("SELECT * FROM history WHERE id = ?", (row_id,)).fetchone()
+    if row is None:
+        return None
+    db.execute("DELETE FROM history WHERE id = ?", (row_id,))
+    db.commit()
+    return dict(row)
+
+
+def restore_row(db, row):
+    """把刪掉的那筆放回去，時間、內容都和原本一樣。原本的編號被新紀錄用掉時改用新編號。回傳編號。"""
+    values = [row[c] for c in COLUMNS]
+    names = ", ".join(COLUMNS)
+    marks = ", ".join("?" * len(COLUMNS))
+    try:
+        db.execute(f"INSERT INTO history (id, {names}) VALUES (?, {marks})", [row["id"], *values])
+        new_id = row["id"]
+    except sqlite3.IntegrityError:
+        new_id = db.execute(f"INSERT INTO history ({names}) VALUES ({marks})", values).lastrowid
+    db.commit()
+    return new_id
+
+
 TYPING_PER_MINUTE = 40  # 估算省下時間用：一般人打中文每分鐘約 40 字
 
 
@@ -725,13 +754,40 @@ def run_window():
         status.config(text="已複製")
         root.after(1500, lambda: status.config(text=""))
 
+    deleted = {"row": None}
+
     def delete():
         r = current()
         if r is None:
             return
-        db.execute("DELETE FROM history WHERE id = ?", (r["id"],))
-        db.commit()
+        sel = tree.selection()
+        index = tree.index(sel[0]) if sel else 0
+        deleted["row"] = delete_row(db, r["id"])
         load()
+        children = tree.get_children()
+        if children:  # 選到原本下一筆，連續刪除時不會跳回最上面
+            nxt = children[min(index, len(children) - 1)]
+            tree.selection_set(nxt)
+            tree.focus(nxt)
+            tree.see(nxt)
+        status.config(text="已刪除一筆")
+        undo_button.pack(side="right")
+
+    def undo():
+        row = deleted["row"]
+        if row is None:
+            return
+        deleted["row"] = None
+        undo_button.pack_forget()
+        new_id = restore_row(db, row)
+        load()
+        for iid, r in rows.items():
+            if r["id"] == new_id:
+                tree.selection_set(iid)
+                tree.focus(iid)
+                tree.see(iid)
+                break
+        flash("已復原")
 
     glass.Button(buttons, "複製結果", lambda: copy("result_text"), kind="accent").pack(side="left")
     glass.Button(buttons, "複製原始辨識", lambda: copy("raw_text")).pack(side="left", padx=8)
@@ -752,6 +808,7 @@ def run_window():
         root.after(2000, lambda: status.config(text=""))
 
     glass.Button(buttons, "加入詞庫", add_selected_word).pack(side="left")
+    undo_button = glass.Button(buttons, "復原", undo)  # 刪除後才出現，關視窗前都可以按
     glass.Button(head, "刪除", delete, kind="danger").pack(side="right", before=meta)
 
     def flash(text, ms=2500):

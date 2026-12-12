@@ -45,7 +45,34 @@ APP_NAMES = {
     "winword.exe": "Word",
     "chrome.exe": "Chrome",
     "msedge.exe": "Edge",
+    "notepad.exe": "記事本",
+    "explorer.exe": "檔案總管",
 }
+
+
+def app_label(exe, desc=""):
+    """清單上顯示的程式名稱：認得的用中文名，不認得用執行檔的「檔案描述」，再不行用檔名。"""
+    return APP_NAMES.get(exe) or desc or exe.removesuffix(".exe")
+
+
+def app_choices(found):
+    """[(執行檔, 描述)] → {顯示名稱: 執行檔}；同名的程式加上檔名區分。"""
+    labels = {}
+    for exe, desc in sorted(found, key=lambda x: app_label(*x).lower()):
+        label = app_label(exe, desc)
+        if label in labels:
+            label = f"{label}（{exe}）"
+        labels[label] = exe
+    return labels
+
+
+def app_from_input(text, choices):
+    """挑選的顯示名稱換回執行檔；自己打的照舊當成執行檔名稱（補上 .exe）。"""
+    text = text.strip()
+    if text in choices:
+        return choices[text]
+    app = text.lower()
+    return app if not app or app.endswith(".exe") else app + ".exe"
 
 
 def load():
@@ -260,7 +287,7 @@ def run_window():
         tree.delete(*tree.get_children())
         table = load().get("app_tones", {})
         for app, tone in sorted(table.items(), key=lambda kv: APP_NAMES.get(kv[0], kv[0]).lower()):
-            name = APP_NAMES.get(app, app.removesuffix(".exe"))
+            name = app_label(app)
             tree.insert("", "end", iid=app, values=(name, tone_names.get(tone, tone)))
 
     add = tk.Frame(tones, bg=PANEL)
@@ -271,17 +298,29 @@ def run_window():
     tree.pack(fill="both", expand=True)
     app_var = tk.StringVar()
     tone_var = tk.StringVar(value="正式")
-    field, entry = glass.entry(add, app_var, width=20)
+    choices = {}
+
+    def list_apps():  # 每次打開下拉選單都重抓：剛開的程式也會出現
+        import apps
+
+        try:
+            choices.clear()
+            choices.update(app_choices(apps.open_apps()))
+        except OSError:
+            pass
+        entry.configure(values=list(choices))
+
+    # 從開著的程式挑；不在清單上的也可以直接打執行檔名稱
+    field, entry = glass.combo(add, app_var, [], width=20, state="normal")
+    entry.configure(postcommand=list_apps)
     field.pack(side="left")
     field, _ = glass.combo(add, tone_var, [v for _, v in TONES], width=6)
     field.pack(side="left", padx=8)
 
     def add_tone(*_):
-        app = app_var.get().strip().lower()
+        app = app_from_input(app_var.get(), choices)
         if not app:
             return
-        if not app.endswith(".exe"):
-            app += ".exe"
         table = load().get("app_tones", {})
         table[app] = {v: k for k, v in TONES}[tone_var.get()]
         saved(app_tones=table)
@@ -311,6 +350,13 @@ def run_window():
     root.update_idletasks()
     w, tall = glass.fit(root, 560 * sc, page.winfo_reqheight())
     root.minsize(min(int(520 * sc), w), min(int(600 * sc), tall))
+
+    def refit():  # 清單和卡片要等視窗出現後才排到最終高度，再量一次，最下面才不會被切掉一截
+        need, room = page.winfo_reqheight(), page.master.winfo_height()  # page 放在可捲動的畫布裡
+        if need > room:
+            glass.fit(root, root.winfo_width(), root.winfo_height() + need - room, root.winfo_x(), root.winfo_y())
+
+    root.after(150, refit)
     root.protocol("WM_DELETE_WINDOW", close)
     root.bind("<Escape>", close)
     root.mainloop()

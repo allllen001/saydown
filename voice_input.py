@@ -106,16 +106,32 @@ HALLUCINATIONS = re.compile(
 )
 # 影片結尾常見的客套話：整段只有這麼短時才當成幻覺（「感謝大家觀看今天的表演」這種正常句子要留著）
 HALLUCINATION_SHORT = re.compile(
-    r"^[\s，。！？、]*(.*訂閱.*頻道.*|.*感謝.*觀看.*|謝謝大家)[\s，。！？、]*$"
+    r"^[\s，。！？、]*(.*訂閱.*頻道.*|.*感謝.*觀看.*)[\s，。！？、]*$"
 )
 SHORT_HALLUCINATION_LEN = 10  # 「請訂閱我的頻道」「感謝您的觀看」都在 10 字內
+# 「謝謝大家」也是 Whisper 在雜音裡常編的話，但老師回訊息也常只說這一句：
+# 錄音裡那一段確實有清楚的人聲就保留，近乎靜音或只有雜音才丟（使用者 12/12 同意）
+THANKS_SHORT = re.compile(r"^[\s，。！？、]*(謝謝大家|謝謝各位|謝謝你們)[\s，。！？、]*$")
+CLEAR_SPEECH_VAD = VadOptions(threshold=0.7, min_speech_duration_ms=250, min_silence_duration_ms=100, speech_pad_ms=0)
+CLEAR_SPEECH_SECONDS = 0.5  # 「謝謝大家」正常說約 0.8 秒以上
 
 
-def is_hallucination(text):
-    """整段都是 Whisper 在靜音或雜音時編出來的話。"""
-    return bool(HALLUCINATIONS.match(text)) or (
-        len(text.strip()) <= SHORT_HALLUCINATION_LEN and bool(HALLUCINATION_SHORT.match(text))
+def is_hallucination(text, spoken=False):
+    """整段都是 Whisper 在靜音或雜音時編出來的話。spoken＝這一段確定有清楚的人聲。"""
+    return (
+        bool(HALLUCINATIONS.match(text))
+        or (len(text.strip()) <= SHORT_HALLUCINATION_LEN and bool(HALLUCINATION_SHORT.match(text)))
+        or (not spoken and bool(THANKS_SHORT.match(text)))
     )
+
+
+def clearly_spoken(audio, start=0.0, end=None):
+    """錄音 start～end 秒之間，有沒有至少 0.5 秒很確定是人在說話的聲音（比辨識用的靜音過濾嚴格）。"""
+    piece = audio[int(start * SAMPLE_RATE): None if end is None else int(end * SAMPLE_RATE) + SAMPLE_RATE // 4]
+    if len(piece) < SAMPLE_RATE * CLEAR_SPEECH_SECONDS:
+        return False
+    speech = get_speech_timestamps(piece, CLEAR_SPEECH_VAD, sampling_rate=SAMPLE_RATE)
+    return sum(s["end"] - s["start"] for s in speech) >= SAMPLE_RATE * CLEAR_SPEECH_SECONDS
 
 
 # 幻覺署名也會黏在正常句子後面（例如「…三樓。字幕志願者 楊茜茜」），把結尾這段切掉。
@@ -1546,7 +1562,10 @@ class VoiceInput:
         kept = [s for s in segments if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1.0)]
         # 先轉成繁體再比對，幻覺句不管出現在哪一段都丟掉
         pieces = [self.to_traditional(s.text).translate(PUNCT_FIX) for s in kept]
-        text = "".join(p for p in pieces if not is_hallucination(p)).strip()
+        # 「謝謝大家」這類短句要看那一段錄音有沒有清楚的人聲（只在對到時才多跑一次 VAD）
+        spoken = [bool(THANKS_SHORT.match(p)) and not quick and clearly_spoken(audio, s.start, s.end)
+                  for p, s in zip(pieces, kept)]
+        text = "".join(p for p, ok in zip(pieces, spoken) if not is_hallucination(p, ok)).strip()
         if not text:
             if not quick:
                 if pieces:
@@ -1557,7 +1576,7 @@ class VoiceInput:
         trimmed = HALLUCINATION_TAIL.sub("", text)
         if trimmed != text and not quick:
             log.info("切掉結尾疑似幻覺的署名（%d 字）", len(text) - len(trimmed))
-        if not trimmed or is_hallucination(trimmed):
+        if not trimmed or is_hallucination(trimmed, any(spoken)):
             return ""
         return strip_fillers(trimmed)
 
@@ -1801,6 +1820,7 @@ class VoiceInput:
         finally:
             if not keep:
                 time.sleep(0.5)  # 等目標程式讀完剪貼簿再還原
+                clip.wait_until_read()  # 大型文件或慢電腦還在讀就再等一下，不要讀到一半被換掉
                 if clip.sequence() == ours:  # 這段時間使用者自己複製了別的東西就不還原
                     clip.restore(old)
 

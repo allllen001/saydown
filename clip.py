@@ -1,4 +1,4 @@
-"""剪貼簿：完整備份與還原（含圖片等格式），以及不進 Win+V 歷史的文字寫入。"""
+"""剪貼簿：完整備份與還原（文字、圖片、檔案、Office 圖形），以及不進 Win+V 歷史的文字寫入。"""
 
 import ctypes
 import time
@@ -26,6 +26,14 @@ kernel32.GlobalSize.argtypes = (wintypes.HGLOBAL,)
 kernel32.GlobalFree.argtypes = (wintypes.HGLOBAL,)
 
 CF_UNICODETEXT = 13
+CF_ENHMETAFILE = 14  # Word、PowerPoint 複製圖形、文字方塊時會有；資料是 GDI 物件，要另外複製
+gdi32 = ctypes.windll.gdi32
+gdi32.GetEnhMetaFileBits.argtypes = (wintypes.HANDLE, wintypes.UINT, ctypes.c_void_p)
+gdi32.GetEnhMetaFileBits.restype = wintypes.UINT
+gdi32.SetEnhMetaFileBits.argtypes = (wintypes.UINT, ctypes.c_char_p)
+gdi32.SetEnhMetaFileBits.restype = wintypes.HANDLE
+gdi32.DeleteEnhMetaFile.argtypes = (wintypes.HANDLE,)
+user32.GetOpenClipboardWindow.restype = wintypes.HWND
 GMEM_MOVEABLE = 0x0002
 # 這些格式的資料不是記憶體區塊（或由系統自動從別的格式轉出），不能逐位元組複製
 NON_HGLOBAL = {2, 3, 9, 14, 0x0080, 0x0081, 0x0082, 0x0083, 0x008E}
@@ -73,6 +81,11 @@ def snapshot():
             fmt = user32.EnumClipboardFormats(fmt)
             if not fmt:
                 break
+            if fmt == CF_ENHMETAFILE:
+                data = _emf_bytes(user32.GetClipboardData(fmt))
+                if data:
+                    items.append((fmt, data))
+                continue
             if fmt in NON_HGLOBAL or fmt in SYNTHESIZED:
                 continue
             handle = user32.GetClipboardData(fmt)
@@ -91,12 +104,35 @@ def snapshot():
     return items
 
 
+def _emf_bytes(handle):
+    """增強型圖元檔（Office 圖形）轉成位元組；讀不到回傳 None。"""
+    if not handle:
+        return None
+    size = gdi32.GetEnhMetaFileBits(handle, 0, None)
+    if not size:
+        return None
+    buf = ctypes.create_string_buffer(size)
+    return buf.raw if gdi32.GetEnhMetaFileBits(handle, size, buf) else None
+
+
+def wait_until_read(limit=1.5):
+    """貼上的程式還開著剪貼簿在讀（大型文件、慢電腦）就等它讀完，最多等 limit 秒。"""
+    deadline = time.time() + limit
+    while user32.GetOpenClipboardWindow() and time.time() < deadline:
+        time.sleep(0.05)
+
+
 def restore(items):
     if items is None or not _open():
         return
     try:
         user32.EmptyClipboard()
         for fmt, data in items:
+            if fmt == CF_ENHMETAFILE:
+                handle = gdi32.SetEnhMetaFileBits(len(data), data)
+                if handle and not user32.SetClipboardData(fmt, handle):
+                    gdi32.DeleteEnhMetaFile(handle)
+                continue
             try:
                 handle = _alloc(data)
             except MemoryError:

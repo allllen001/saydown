@@ -185,3 +185,26 @@ def test_load_config_rejects_non_object(tmp_path, monkeypatch):
     monkeypatch.setattr(vi, "CONFIG_PATH", bad)
     with pytest.raises(ValueError):
         vi.load_config()
+
+def thanks_seg(text):
+    s = seg(text)
+    s.start, s.end = 0.0, 1.0
+    return s
+
+
+def test_thanks_dropped_when_audio_is_silent():
+    # 測試用的錄音全是 0：沒有清楚的人聲，「謝謝大家」當成雜訊幻覺
+    assert recognize([thanks_seg("谢谢大家")]) == ""
+
+
+def test_thanks_kept_when_clearly_spoken(monkeypatch):
+    monkeypatch.setattr(vi, "clearly_spoken", lambda audio, start=0.0, end=None: True)
+    assert recognize([thanks_seg("谢谢大家。")]) == "謝謝大家。"
+    assert recognize([seg("今天辛苦了。"), thanks_seg("谢谢大家。")]) == "今天辛苦了。謝謝大家。"
+    assert recognize([thanks_seg("感謝觀看")]) == ""  # 影片結尾客套話不管有沒有人聲都丟
+
+
+def test_clearly_spoken_needs_real_speech():
+    assert not vi.clearly_spoken(vi.np.zeros(32000, vi.np.float32))
+    rng = vi.np.random.default_rng(0)
+    assert not vi.clearly_spoken((rng.standard_normal(32000) * 0.01).astype(vi.np.float32))

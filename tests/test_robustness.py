@@ -1,5 +1,6 @@
 """出錯時不能讓說的話不見：剪貼簿被占用、放開按鍵的訊號遺失、設定檔打錯。"""
 
+import ctypes
 import types
 
 import keyboard
@@ -100,3 +101,29 @@ def test_llm_notice_once_when_ollama_goes_away():
     assert me.llm_notice is False  # 一直連不上就不再重複說
     vi.VoiceInput.set_llm_ok(me, True)
     assert me.llm_notice is False
+
+
+def test_emf_round_trip_without_clipboard():
+    # Office 圖形（增強型圖元檔）轉成位元組再轉回來，內容不變；不碰真的剪貼簿
+    gdi32 = clip.gdi32
+    gdi32.CreateEnhMetaFileW.restype = clip.wintypes.HDC
+    gdi32.CloseEnhMetaFile.restype = clip.wintypes.HANDLE
+    gdi32.CloseEnhMetaFile.argtypes = (clip.wintypes.HDC,)
+    hdc = gdi32.CreateEnhMetaFileW(None, None, None, None)
+    gdi32.Rectangle.argtypes = (clip.wintypes.HDC,) + (ctypes.c_int,) * 4
+    gdi32.Rectangle(hdc, 0, 0, 40, 40)
+    emf = gdi32.CloseEnhMetaFile(hdc)
+    data = clip._emf_bytes(emf)
+    assert data
+    again = gdi32.SetEnhMetaFileBits(len(data), data)
+    assert clip._emf_bytes(again) == data
+    gdi32.DeleteEnhMetaFile(emf)
+    gdi32.DeleteEnhMetaFile(again)
+
+
+def test_wait_until_read(monkeypatch):
+    calls = iter([1, 1, 0])  # 目標程式還開著剪貼簿兩次，第三次讀完
+    monkeypatch.setattr(clip.user32, "GetOpenClipboardWindow", lambda: next(calls))
+    monkeypatch.setattr(clip.time, "sleep", lambda s: None)
+    clip.wait_until_read()
+    assert next(calls, "done") == "done"

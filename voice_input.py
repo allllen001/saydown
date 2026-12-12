@@ -142,8 +142,8 @@ CLEANUP_RULES = """整理規則：
 2. 刪除口語贅詞（嗯、呃、那個、就是說、然後然後）、句尾多餘的「這樣」「這樣子」與無意義的重複。
 3. 說話者中途改口時，只保留最後的說法。
 4. 修正明顯的同音錯字。
-5. 只有說話者明確一項一項列舉（例如說了第一、第二）時才整理成條列；一般的敘述和連續提問保持原本的句子，不要拆成條列。
-6. 保留原本的意思與口吻，不新增內容、不刪減資訊、不擴寫。話沒說完就停在原處，不要猜測補完。
+5. 只有說話者明確一項一項列舉（例如說了第一點、第二點）時才整理成條列：每一點各一行，開頭寫「1. 」「2. 」，不保留「第一點」這類字；一般的敘述和連續提問保持原本的句子，不要拆成條列。
+6. 保留原本的意思與口吻，不新增內容、不刪減資訊、不擴寫。「順便」「另外」「先」「再」「也」這類詞有意思，不要刪。話沒說完就停在原處，不要猜測補完。
 7. 英文詞彙保持英文原文。
 8. 說話者說「換行」時在該處換一行，說「新段落」或「下一段」時在該處空一行開新段落；這些口令本身不要輸出。"""
 
@@ -209,13 +209,15 @@ ASK_RULES = """你是寫作助手。使用者用說的提出要求（語音辨�
 1. 使用台灣繁體中文與台灣慣用語，標點用全形；使用者要求其他語言時照辦。
 2. 使用者是台灣國小老師，內容符合學校情境，語氣自然得體。
 3. 只輸出內容本身，不要加說明、前言、「以下是…」或引號，也不要用 Markdown 標題與粗體。
-4. 只寫使用者提到的事。不要自行補上時間、地點、截止期限、繳費方式、聯絡方式、理由或後果；
+4. 只寫使用者提到的事。不要自行補上活動名稱、時間、地點、截止期限、繳費方式、聯絡方式、理由或後果；
    缺少的資訊直接省略，不要用「○○」留空。使用者說的日期、時間照原話寫（「下週一」不可寫成「本週一」）。
-5. 篇幅配合要求，沒說要長就寫兩三句。"""
+5. 篇幅配合要求，沒說要長就寫兩三句。
+6. 下面的示範只示範寫法，示範裡的事情不要寫進你的回答。"""
 
+# 示範內容刻意和常見要求（帶東西、戶外教學）無關：示範裡的活動名稱曾被模型照抄進回答
 ASK_EXAMPLE = (
-    "嗯幫我寫一段簡短的通知給家長，說明天戶外教學要帶水壺跟帽子",
-    "各位家長好：\n明天戶外教學，請協助孩子攜帶水壺與帽子，謝謝您的配合！",
+    "嗯幫我回家長說謝謝他提醒，我會再多注意孩子的午餐",
+    "家長您好：\n謝謝您的提醒，我會再多注意孩子的午餐，謝謝！",
 )
 # 每次呼叫 Ollama 都帶同一組參數（num_ctx 不同會讓 Ollama 重新載入模型，所以固定一個值）
 LLM_OPTIONS = {
@@ -359,8 +361,18 @@ EDIT_EXAMPLE = (
 FILLERS = re.compile(r"(^|[，。！？、；\n])\s*(?:嗯+|呃+|(?:恩+|欸+|ㄜ+)(?=[\s，、。！？；]|$))\s*[，、]?\s*")
 
 
-# 「下午 3 點」→「下午3點」：中文和數字之間不留半形空白
-CJK_DIGIT_SPACE = re.compile(r"(?<=[一-鿿，。、；：！？）])[  ]+(?=\d)|(?<=\d)[  ]+(?=[一-鿿，。、；：！？（])")
+# 口頭禪「那個」「就是」：只刪句首或標點後、而且後面有停頓（逗號）的，
+# 「那個學生」「就是這本書」這種有意思的不刪（使用者 12/12 決定）
+SPOKEN_FILLERS = re.compile(
+    r"(^|[，。！？、；\n])\s*(?:那個\s*[，、]\s*(?:就是說?\s*[，、]?\s*)?|就是說?\s*[，、]\s*)"
+)
+
+# 「下午 3 點」→「下午3點」、「和 PaGamO 練習」→「和PaGamO練習」：中文和英文、數字之間不留空白
+# （使用者 12/12 決定；「Google Classroom」這種英文詞本身的空白保留）
+CJK_LATIN_SPACE = re.compile(
+    r"(?<=[一-鿿，。、；：！？（）「」『』])[ 　]+(?=[A-Za-z0-9])"
+    r"|(?<=[A-Za-z0-9%])[ 　]+(?=[一-鿿，。、；：！？（）「」『』])"
+)
 
 
 # 中文旁邊的半形標點換成全形，例如 Whisper 偶爾輸出的「開會,請」
@@ -368,9 +380,42 @@ HALF_PUNCT = {",": "，", "?": "？", "!": "！", ";": "；", ":": "："}
 CJK_HALF_PUNCT = re.compile(r"(?<=[一-鿿])[,?!;:](?!\d)|[,?!;:](?=[一-鿿])")
 
 
-def strip_fillers(text):
+def strip_fillers(text, spaces=True):
+    """去掉語助詞與句首口頭禪；spaces=True 時也拿掉中文和英文、數字之間的空白。"""
     text = CJK_HALF_PUNCT.sub(lambda m: HALF_PUNCT[m.group()], text)
-    return CJK_DIGIT_SPACE.sub("", FILLERS.sub(r"\1", text)).strip()
+    text = FILLERS.sub(r"\1", text)
+    for _ in range(3):  # 「那個，那個，」連著好幾個
+        shorter = SPOKEN_FILLERS.sub(r"\1", text)
+        if shorter == text:
+            break
+        text = shorter
+    if spaces:
+        text = CJK_LATIN_SPACE.sub("", text)
+    return text.strip()
+
+
+# 「第一點，…；第二點，…」：明確一項一項列舉時分行編號（使用者 12/12 決定）。模型常把列舉留在同一行，由程式處理
+LIST_MARK = re.compile(r"(?:^|(?<=[，。；！？：\n]))\s*第([一二三四五六七八九十])(?:點|項)?\s*[，、：:]\s*")
+INLINE_NUMBER = re.compile(r"(?<=[。；！？])\s*(?=\d{1,2}[.．]\s?\S)")
+CN_DIGITS = "一二三四五六七八九十"
+
+
+def number_lists(text):
+    """把同一行裡的「第一點、第二點……」或「1. … 2. …」改成每點一行、用 1. 2. 編號。"""
+    marks = list(LIST_MARK.finditer(text))
+    if len(marks) >= 2 and [m.group(1) for m in marks] == list(CN_DIGITS[: len(marks)]):
+        intro = text[: marks[0].start()].strip()
+        lines = [intro] if intro else []
+        for i, m in enumerate(marks):
+            end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+            item = text[m.end():end].strip().rstrip("，；、")
+            if item and item[-1] not in "。！？":
+                item += "。"
+            lines.append(f"{i + 1}. {item}")
+        return "\n".join(lines)
+    if re.search(r"(?:^|[。；！？\n])\s*1[.．]\s?\S", text) and re.search(r"[。；！？]\s*2[.．]\s?\S", text):
+        return INLINE_NUMBER.sub("\n", text)
+    return text
 
 
 def keep_dictionary_words(text, cc, words):
@@ -1689,7 +1734,10 @@ class VoiceInput:
                 if mode in ("english", "ask"):
                     mode = "cleanup"
         if MODES[mode]["traditional"] and polish:
-            result = strip_fillers(self.to_traditional(result).translate(PUNCT_FIX))
+            # 改寫選取文字時不動空白：選取文字裡沒被改到的地方要一字不改
+            result = strip_fillers(self.to_traditional(result).translate(PUNCT_FIX), spaces=not selected)
+        if mode in ("cleanup", "formal") and not selected:
+            result = number_lists(result)
         if mode == "chat" and not selected:
             result = result.removesuffix("。")  # 聊天訊息句尾不打句號，模型常忘記，由程式處理
         t2 = time.time()

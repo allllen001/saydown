@@ -16,6 +16,7 @@ import requests
 MAX_TEXT = 20000  # 讀不到游標位置、只能讀整個輸入框時，太長就不觀察，避免每次讀取都很慢
 NEAR = 3000  # 讀游標前後各幾個字：長文件（論文、Word）也只讀這一小段，貼上的那段一定在裡面
 WATCH_SECONDS = 300
+MAX_CHANGE = 15  # 一處改動最多幾個字還算「改一個詞」（長的專有名詞、英文產品名放得下）
 POLL_SECONDS = 0.5  # 改完字馬上按 Enter 送出也要讀得到送出前的內容
 
 _local = threading.local()
@@ -160,10 +161,11 @@ def looks_like_correction(original, edited):
     a, b = strip(original), strip(edited)
     if a == b or not b:
         return False
-    ratio = difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
-    changed = sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in
-                  difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if tag != "equal")
-    return ratio >= 0.6 and changed <= max(12, len(a) // 4)
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    # 每一處分開算：一句話裡改好幾個名字（「Cloud→Claude」「Codecs→Codex」…）加起來很多字，但每處都只是一個詞；
+    # 整段重寫會讓相同的部分少於一半，刪掉或補上一大段則會有一處改動特別長
+    changes = [max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal"]
+    return matcher.ratio() >= 0.5 and max(changes) <= MAX_CHANGE
 
 
 PROMPT = """使用者用語音輸入得到「原句」，再手動改成「改後」。請找出他改正的詞：

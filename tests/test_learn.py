@@ -26,6 +26,19 @@ def test_looks_like_correction():
     assert not learn.looks_like_correction("今天天氣很好我們去公園", "完全不同的一段內容在這裡")
 
 
+def test_several_names_fixed_in_one_sentence():
+    # 一句話改好幾個聽錯的產品名：加起來超過 12 字，但每處都只是一個詞，要算改字
+    pasted = "我常用Cloud、Codecs跟Anti Gravity，Grog還沒用過，Mews也還沒用過。"
+    edited = "我常用Claude、Codex跟Antigravity，Grok還沒用過，Muse也還沒用過。"
+    assert learn.looks_like_correction(pasted, edited)
+
+
+def test_big_insert_or_delete_is_not_a_correction():
+    pasted = "明天下午三點在視聽教室開會，請準時出席。"
+    assert not learn.looks_like_correction(pasted, pasted + "另外記得帶上學期的成績單和家長聯絡簿過來")
+    assert not learn.looks_like_correction(pasted + "另外記得帶上學期的成績單和家長聯絡簿過來", pasted)
+
+
 def test_norm_newlines():
     assert learn.norm("a\r\nb\rc") == "a\nb\nc"
 

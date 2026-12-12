@@ -69,13 +69,28 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/IM Saydown.exe /F"; Flags: runhidd
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+var
+  WasRunning: Boolean;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
+  { 記下安裝前 Saydown 有沒有在執行：安靜安裝（自動更新）完要把它開回來 }
+  WasRunning := Exec(ExpandConstant('{cmd}'), '/C tasklist /FI "IMAGENAME eq Saydown.exe" /NH | find /I "Saydown.exe" >NUL',
+    '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
   { 更新時先關掉執行中的 Saydown（守護程式會把主程式重開，所以全部一起關） }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM Saydown.exe /F', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  { 一般安裝最後一頁有「啟動 Saydown」可勾；安靜安裝沒有那一頁，原本開著就自動開回來 }
+  if (CurStep = ssPostInstall) and WasRunning and WizardSilent then
+    ExecAsOriginalUser(ExpandConstant('{app}\Saydown.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

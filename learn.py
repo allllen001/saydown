@@ -1,9 +1,12 @@
 """自動學詞：貼上後觀察使用者有沒有改字，改了就把正確寫法加入詞庫。
 
 做法和 Typeless 一樣：貼上後用 UI Automation 讀目前輸入框的文字，
-之後每隔幾秒再讀一次，直到使用者離開這個輸入框、開始下一段口述或超過時限。
+之後每 0.5 秒再讀一次，直到送出訊息、輸入框不見了或超過時限。
+離開輸入框、開始下一段口述時先判斷一次，再繼續觀察（回來再改照樣學得到）。
 比對貼上的那一段前後差異，小幅修改（像把「視聽室」改成「視聽教室」）才算改字，
 交給修稿模型挑出被改正的詞，再檢查一次才加入詞庫。整段改寫、補寫新句子都不學。
+改對的詞早就在詞庫裡（加進詞庫也沒用、模型照樣聽錯）時，改記「聽錯的寫法 → 正確寫法」，
+之後辨識結果直接取代。
 """
 
 import difflib
@@ -147,18 +150,27 @@ def edited_segment(before, pasted, after):
 
 
 def replaced(before, pasted, after):
-    """輸入框被清空或整個換成別的內容：聊天程式（Claude、LINE）按 Enter 送出訊息後就是這樣。"""
-    a = norm(after).strip()
-    if len(a) < len(norm(pasted).strip()) / 2:
+    """輸入框被清空，或貼上的那段已經不在裡面：聊天程式（Claude、LINE）按 Enter 送出訊息後就是這樣。
+
+    只看貼上的那段還在不在，不看整個輸入框：接著口述好幾段後輸入框變長，也不會被當成送出。
+    """
+    p, a = norm(pasted).strip(), norm(after).strip()
+    if len(a) < len(p) / 2:
         return True
-    # quick_ratio 只比字的組成，長文件每 0.5 秒算一次也很快；差這麼多一定不是在改同一段
-    return difflib.SequenceMatcher(None, norm(before), a, autojunk=False).quick_ratio() < 0.5
+    if p in a:
+        return False  # 最常見的情形（還沒改），不必逐字比對
+    # 貼上的那段有一半以上的字還按順序留在輸入框裡，就是還在改同一段
+    kept = sum(m.size for m in difflib.SequenceMatcher(None, p, a, autojunk=False).get_matching_blocks())
+    return kept < len(p) / 2
+
+
+def strip_punct(text):
+    return re.sub(r"[\s，。、！？；：,.!?;:「」『』（）()]", "", text)
 
 
 def looks_like_correction(original, edited):
     """小幅改字才學；整段重寫、只動標點空白、刪掉一大段都不算。"""
-    strip = lambda s: re.sub(r"[\s，。、！？；：,.!?;:「」『』（）()]", "", s)
-    a, b = strip(original), strip(edited)
+    a, b = strip_punct(original), strip_punct(edited)
     if a == b or not b:
         return False
     matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
@@ -198,11 +210,79 @@ def extract_terms(original, edited, cfg):
         terms = json.loads(match.group(0)) if match else []
     except ValueError:
         return []
+    return sort_terms(terms, original, edited, cfg)
+
+
+def sort_terms(terms, original, edited, cfg):
+    """模型挑出的詞分成（新詞, 詞庫已有的詞）。詞庫已有卻又被改出來，代表加進詞庫也沒用，要改記改錯對照。"""
     known = set(cfg.get("dictionary", []))
-    good = []
+    new, old = [], []
     for t in terms:
         t = str(t).strip()
         # 必須真的是改後才出現的寫法，模型不能自己編
-        if 2 <= len(t) <= 30 and t in edited and t not in original and t not in known and t not in good:
-            good.append(t)
-    return good
+        if not (2 <= len(t) <= 30 and t in edited and t not in original) or t in new or t in old:
+            continue
+        (old if t in known else new).append(t)
+    return new, old
+
+
+LATIN = re.compile(r"[A-Za-z0-9]")
+PUNCT = " \t\r\n，。、！？；：,.!?;:「」『』（）()\"'"
+
+
+def wrong_form(original, edited, term, cfg):
+    """term 在改後的位置對回原句，找出原本被聽成什麼（改錯對照的左邊）；找不到或不適合記就回傳 None。"""
+    matcher = difflib.SequenceMatcher(None, original, edited, autojunk=False)
+    ops = matcher.get_opcodes()
+    p = edited.find(term)
+    while p >= 0:
+        lo = hi = None
+        for tag, i1, i2, j1, j2 in ops:
+            if lo is None and j1 <= p < j2:
+                lo = i1 + (p - j1) if tag == "equal" else i1
+            if hi is None and j1 < p + len(term) <= j2:
+                hi = i1 + (p + len(term) - j1) if tag == "equal" else i2
+        if lo is not None and hi is not None and lo < hi:
+            # 英文要補成完整單字：「Cloud」改成「Claude」時，比對可能只對到中間幾個字母
+            while lo > 0 and LATIN.match(original[lo - 1]) and LATIN.match(original[lo]):
+                lo -= 1
+            while hi < len(original) and LATIN.match(original[hi]) and LATIN.match(original[hi - 1]):
+                hi += 1
+            wrong = original[lo:hi].strip(PUNCT)
+            if good_pair(wrong, term, cfg):
+                return wrong
+        p = edited.find(term, p + 1)
+    return None
+
+
+def good_pair(wrong, right, cfg):
+    if not wrong or wrong.lower() in right.lower() or len(wrong) > 30:
+        return False  # 只差大小寫，或只是在原本的字前後補字（「教室」→「視聽教室」），都不是聽錯
+    if not LATIN.search(wrong) and len(wrong) < 2:
+        return False  # 中文單一個字到處都是，換掉會改壞別的句子
+    if wrong in cfg.get("dictionary", []):
+        return False
+    return all(r.get("from") != wrong for r in replacements(cfg))
+
+
+def replacements(cfg):
+    """設定檔裡的改錯對照；手動改壞的條目略過。"""
+    out = []
+    for r in cfg.get("replacements", []) or []:
+        if isinstance(r, dict) and isinstance(r.get("from"), str) and isinstance(r.get("to"), str) and r["from"].strip():
+            out.append(r)
+    return out
+
+
+def apply_replacements(text, pairs):
+    """把改錯對照套到文字上。英文只換整個單字、不分大小寫；已經是正確寫法的地方不動（跑兩次也不會重複換）。"""
+    for r in pairs:
+        wrong, right = r["from"], r["to"]
+        if LATIN.search(wrong):
+            pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(wrong) + r"(?![A-Za-z0-9])", re.I)
+            fix = lambda s, pattern=pattern, right=right: pattern.sub(lambda m: right, s)
+        else:
+            fix = lambda s, wrong=wrong, right=right: s.replace(wrong, right)
+        parts = text.split(right)
+        text = right.join(fix(part) for part in parts)
+    return text

@@ -273,9 +273,37 @@ def load_dictionary():
 
 def save_dictionary(words):
     """只改 config.json 的 dictionary，其他設定原樣保留；Saydown下次處理時會自動讀到。"""
+    save_key("dictionary", words)
+
+
+def load_replacements():
+    """改錯對照：[{"from": 聽錯的寫法, "to": 正確寫法}]；舊設定檔沒有這欄就是空的。"""
+    import learn
+
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        return learn.replacements(json.load(f))
+
+
+def save_replacements(pairs):
+    save_key("replacements", pairs)
+
+
+def add_replacement(wrong, right):
+    wrong, right = wrong.strip(), right.strip()
+    if not wrong or not right:
+        return False
+    pairs = load_replacements()
+    if any(r["from"] == wrong for r in pairs):
+        return False
+    save_replacements(pairs + [{"from": wrong, "to": right}])
+    return True
+
+
+def save_key(key, value):
+    """只改 config.json 的一個欄位，其他設定原樣保留。"""
     with open(CONFIG_PATH, encoding="utf-8") as f:
         cfg = json.load(f)
-    cfg["dictionary"] = words
+    cfg[key] = value
     tmp = CONFIG_PATH.with_name(f"config.{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -495,9 +523,24 @@ def open_dictionary(parent):
             return
         box.delete(0, "end")
         words = load_dictionary()
+        pairs = load_replacements()
         for w in words:
             box.insert("end", w)
-        count.config(text=f"{len(words)} 個詞")
+        # 改錯對照接在詞後面：從改字學到，只能刪除（要改就刪掉讓它重新學）
+        for r in pairs:
+            box.insert("end", f"{r['from']} → {r['to']}")
+            box.itemconfig("end", fg=glass.MUTED)
+        shown["words"], shown["pairs"] = words, pairs
+        count.config(text=f"{len(words)} 個詞、{len(pairs)} 條改錯對照" if pairs else f"{len(words)} 個詞")
+
+    shown = {"words": [], "pairs": []}  # 清單目前顯示的內容，用位置分辨是詞還是改錯對照
+
+    def picked_pair():
+        picked = box.curselection()
+        if not picked or picked[0] < len(shown["words"]):
+            return None
+        i = picked[0] - len(shown["words"])
+        return shown["pairs"][i] if i < len(shown["pairs"]) else None
 
     editing = {"word": None}  # 正在修改的詞；None＝輸入框是新增
 
@@ -543,12 +586,17 @@ def open_dictionary(parent):
 
     def edit(*_):
         picked = box.curselection()
-        if picked:
+        if picked and picked_pair() is None:
             set_editing(box.get(picked[0]))
 
     def remove():
         picked = box.curselection()
         if not picked:
+            return
+        pair = picked_pair()
+        if pair is not None:
+            save_replacements([r for r in load_replacements() if r["from"] != pair["from"]])
+            refresh()
             return
         words = load_dictionary()
         target = box.get(picked[0])
@@ -565,7 +613,7 @@ def open_dictionary(parent):
 
     save_button = glass.Button(row, "新增", add, kind="accent")
     save_button.pack(side="left", padx=(8, 0))
-    glass.Button(bottom, "刪除這個詞", remove, kind="danger").pack(side="right")
+    glass.Button(bottom, "刪除", remove, kind="danger").pack(side="right")
     glass.Button(bottom, "修改", edit).pack(side="right", padx=(0, 8))
     entry.bind("<Return>", add)
     box.bind("<Double-1>", edit)
@@ -837,12 +885,17 @@ def run_window():
                     cfg = json.load(f)
                 if not cfg.get("auto_learn", True) or not learn.looks_like_correction(old, new):
                     return
-                added = [t for t in learn.extract_terms(old, new, cfg) if add_word(t)]
+                fresh, known = learn.extract_terms(old, new, cfg)
+                added = [t for t in fresh if add_word(t)]
+                for right in known:  # 詞庫已有卻又被聽錯：記成改錯對照
+                    wrong = learn.wrong_form(old, new, right, cfg)
+                    if wrong and add_replacement(wrong, right):
+                        added.append(f"{wrong} → {right}")
             except Exception:
                 return
             if added:
                 def done():
-                    flash("已加入詞庫：" + "、".join(added), 4000)
+                    flash("已記住：" + "、".join(added), 4000)
                     if dictionary["refresh"]:
                         dictionary["refresh"]()
 

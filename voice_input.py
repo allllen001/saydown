@@ -660,6 +660,10 @@ DEFAULT_SKIP_APPS = [
 
 # 模擬 Ctrl+C 讀選取與貼上都會暫時借用剪貼簿，兩段錄音前後重疊時不能同時進行
 CLIPBOARD_LOCK = threading.Lock()
+# 正在觀察改字的段落：每段口述一條執行緒，連續口述太多段時最舊的先結算結束
+WATCHES = []
+WATCH_LOCK = threading.Lock()
+MAX_WATCHES = 5
 
 
 class Selection:
@@ -1706,6 +1710,9 @@ class VoiceInput:
             log.info("沒有辨識到內容（%.1fs 音訊）", len(audio) / SAMPLE_RATE)
             self.job_overlay().flash("沒有聽到說話聲")
             return
+        # 改錯對照（從使用者改字學到）：修稿前先換好，修稿模型拿到的就是對的詞；歷史紀錄照實存聽到的原文
+        heard, pairs = raw, learn.replacements(self.cfg)
+        raw = learn.apply_replacements(raw, pairs)
         if mode == "cleanup" and app:
             tone = self.cfg.get("app_tones", DEFAULT_APP_TONES).get(app, mode)
             if tone in ("cleanup", "formal", "chat"):  # 手動改設定檔打錯字時照一般聽寫，不要整句失敗
@@ -1759,6 +1766,9 @@ class VoiceInput:
             result = number_lists(result)
         if mode == "chat" and not selected:
             result = result.removesuffix("。")  # 聊天訊息句尾不打句號，模型常忘記，由程式處理
+        if not selected and mode != "ask":
+            # 修稿模型可能又改回聽錯的寫法，貼上前再換一次；改寫選取文字時沒被改到的地方要一字不改，不套用
+            result = learn.apply_replacements(result, pairs)
         t2 = time.time()
         log.info(
             "模式=%s%s 音訊=%.1fs 辨識=%.2fs 修稿=%.2fs 字數=%d→%d%s",
@@ -1789,7 +1799,7 @@ class VoiceInput:
             try:
                 saved_mode = f"translate:{translate_target(self.cfg) or 'en'}" if mode == "english" else mode
                 history.add(
-                    saved_mode, app, raw, selected, result, len(audio) / SAMPLE_RATE,
+                    saved_mode, app, heard, selected, result, len(audio) / SAMPLE_RATE,
                     t1 - t0, t2 - t1, number(self.cfg, "history_keep_days", 30),
                 )
             except Exception:
@@ -1841,52 +1851,94 @@ class VoiceInput:
                 log.info("學詞略過（%s）：讀到的文字裡找不到剛貼上的那段", app)
                 return
             log.info("學詞觀察中（%s）", app)
-            last, why = before, "超過時限"
-            deadline = time.time() + learn.WATCH_SECONDS
-            while time.time() < deadline:
-                if self.session != session:
-                    why = "開始下一段口述"
-                    break
-                time.sleep(learn.POLL_SECONDS)
-                now = learn.focused_element()
-                if now is None or not learn.same_element(el, now):
-                    why = "離開輸入框"  # 以最後讀到的內容為準
-                    break
-                text = learn.read(el)
-                if text is None or len(text) > learn.MAX_TEXT:
-                    why = "讀不到文字"
-                    break
-                if learn.replaced(before, pasted, text):
-                    # 送出後輸入框變空白：以送出前最後讀到的內容判斷有沒有改字，不然改好的名字全部漏掉
-                    why = "送出訊息"
-                    break
-                last = text
-            edited = learn.edited_segment(before, pasted, last)
-            if not edited:
-                log.info("學詞結束（%s，%s）：貼上的那段沒有改", app, why)
+            watch = {"stop": False}
+            with WATCH_LOCK:
+                WATCHES.append(watch)
+                if len(WATCHES) > MAX_WATCHES:  # 連續口述很多段：最舊的那段先結算再結束
+                    WATCHES.pop(0)["stop"] = True
+            try:
+                # 離開輸入框、開始下一段口述只是「結算點」：先判斷一次，再繼續看（回來再改照樣學得到）
+                last = checked = before
+                settled, why, seen, here = False, "超過時限", session, True
+                deadline = time.time() + learn.WATCH_SECONDS
+                while time.time() < deadline:
+                    if watch["stop"]:
+                        why = "同時觀察太多段"
+                        break
+                    time.sleep(learn.POLL_SECONDS)
+                    text = learn.read(el)  # 焦點不在這裡也讀得到；輸入框關掉或不見了才會讀不到
+                    if text is None or len(text) > learn.MAX_TEXT:
+                        why = "讀不到文字"
+                        break
+                    if learn.replaced(before, pasted, text):
+                        # 送出後輸入框變空白：以送出前最後讀到的內容判斷有沒有改字，不然改好的名字全部漏掉
+                        why = "送出訊息"
+                        break
+                    last = text
+                    point = None
+                    if self.session != seen:
+                        seen, point = self.session, "開始下一段口述"
+                    now = learn.focused_element()
+                    was_here, here = here, now is not None and learn.same_element(el, now)
+                    if was_here and not here:
+                        point = point or "離開輸入框"
+                    if point and last != checked:
+                        self.settle_edit(app, point, before, pasted, last, final=False)
+                        checked, settled = last, True
+            finally:
+                with WATCH_LOCK:
+                    if watch in WATCHES:
+                        WATCHES.remove(watch)
+            if settled and last == checked:
+                log.info("學詞結束（%s，%s）：之後沒有再改", app, why)
                 return
-            if not learn.looks_like_correction(pasted, edited):
-                log.info("學詞結束（%s，%s）：改動太大或只改標點，不算改字", app, why)
-                return
-            terms = learn.extract_terms(pasted, edited, self.cfg)
-            added = [t for t in terms if history.add_word(t)]
-            if not added:
-                log.info("學詞結束（%s，%s）：有改字，但沒挑出新詞（模型回 %s）", app, why, terms)
-                return
-            log.info("自動學詞（%s，%s）：%s", app, why, "、".join(added))
-            self.announce_learned(added)
+            self.settle_edit(app, why, before, pasted, last, final=True)
         except Exception:
             log.exception("觀察改字失敗")
 
-    def announce_learned(self, words):
-        """學到新詞：Windows 通知（會留在通知中心，錯過也找得到）＋浮動列綠勾 6 秒＋輕提示音。"""
+    def settle_edit(self, app, why, before, pasted, text, final):
+        """判斷貼上的那段被改成 text 算不算改字，算的話學新詞或改錯對照；有改卻沒記到時說明原因。"""
+        tag = "學詞結束" if final else "學詞結算"
+        edited = learn.edited_segment(before, pasted, text)
+        if not edited:
+            log.info("%s（%s，%s）：貼上的那段沒有改", tag, app, why)
+            return
+        if not learn.looks_like_correction(pasted, edited):
+            log.info("%s（%s，%s）：改動太大或只改標點，不算改字", tag, app, why)
+            if learn.strip_punct(pasted) != learn.strip_punct(edited):  # 只改標點、空白不必提示
+                self.learn_hint("有看到你改字，但改動太大，沒有記下來")
+            return
+        new, known = learn.extract_terms(pasted, edited, self.cfg)
+        added = [t for t in new if history.add_word(t)]
+        pairs = []
+        for right in known:
+            wrong = learn.wrong_form(pasted, edited, right, self.cfg)
+            if wrong and history.add_replacement(wrong, right):
+                pairs.append(f"{wrong} → {right}")
+        if not added and not pairs:
+            log.info("%s（%s，%s）：有改字，但沒挑出要記的詞（新詞 %d 個、詞庫已有 %d 個）",
+                     tag, app, why, len(new), len(known))
+            self.learn_hint("這個詞已經在詞庫" if known else "有看到你改字，但沒有要記的詞")
+            return
+        log.info("自動學詞（%s，%s）：%s", app, why, "、".join(added + pairs))
+        self.announce_learned(added, pairs)
+
+    def learn_hint(self, text):
+        """有改字卻沒記到：浮動列短暫說明原因，不發通知、不出聲；正在錄下一段時不打擾。"""
+        if self.active_mode is None:
+            self.overlay.flash(text, 4)
+
+    def announce_learned(self, words, pairs=()):
+        """學到新詞或改錯對照：Windows 通知（會留在通知中心，錯過也找得到）＋浮動列綠勾 6 秒＋輕提示音。"""
+        text = "、".join([*words, *pairs])
+        title = "已加入詞庫" if not pairs else "記住了" if not words else "已加入詞庫、記住了改錯"
         try:
-            self.icon.notify("、".join(words), "已加入詞庫")
+            self.icon.notify(text, title)
         except Exception:
             log.exception("系統通知失敗")
         if self.active_mode is not None:
             return  # 正在錄下一段：浮動列和提示音都不打擾，通知已經發了
-        self.overlay.learned("、".join(words), 6)
+        self.overlay.learned(text, 6, title)
         if self.cfg.get("beep", True):
             beep("learned")
 

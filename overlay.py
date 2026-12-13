@@ -189,9 +189,9 @@ class Overlay:
         """短暫顯示訊息後自動消失，例如錄音太短、沒聽到聲音。"""
         self.cmds.put(("flash", label, seconds))
 
-    def learned(self, words, seconds=6):
-        """自動學詞成功：綠色勾勾＋學到的詞，比一般 flash 醒目、停留較久。"""
-        self.cmds.put(("learned", words, seconds))
+    def learned(self, words, seconds=6, title="已加入詞庫"):
+        """自動學詞成功：綠色勾勾＋標題＋學到的詞，比一般 flash 醒目、停留較久。"""
+        self.cmds.put(("learned", (title, words), seconds))
 
     def hide(self):
         self.cmds.put(("hidden", "", None))
@@ -537,9 +537,9 @@ class Overlay:
             d.line([(cx - r * 0.45, cy + r * 0.02), (cx - r * 0.1, cy + r * 0.38), (cx + r * 0.48, cy - r * 0.34)],
                    fill=(255, 255, 255, 255), width=w, joint="curve")
             tx = cx + int(18 * s)
-            d.text((tx, cy), "已加入詞庫", font=self.f_label, fill=GREEN + (255,), anchor="lm")
-            words = self.label
-            wx = tx + int(d.textlength("已加入詞庫", font=self.f_label)) + int(12 * s)
+            title, words = self.label
+            d.text((tx, cy), title, font=self.f_label, fill=GREEN + (255,), anchor="lm")
+            wx = tx + int(d.textlength(title, font=self.f_label)) + int(12 * s)
             room = x0 + pw - int(20 * s) - wx
             while words and d.textlength(words, font=self.f_label) > room:  # 太多詞就截斷
                 words = words[:-2] + "…" if len(words) > 2 else ""

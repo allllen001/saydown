@@ -1,0 +1,5 @@
+# Orca 開新工作樹時自動執行（Windows 用 cmd 語法）
+scripts:
+  setup: |
+    uv venv --python 3.12 .venv
+    uv pip install --python .venv -r requirements.txt

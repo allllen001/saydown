@@ -2,4 +2,4 @@
 scripts:
   setup: |
     uv venv --python 3.12 .venv
-    uv pip install --python .venv -r requirements.txt
+    uv pip install --python .venv -r requirements.txt pytest

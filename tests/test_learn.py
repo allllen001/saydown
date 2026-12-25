@@ -1,5 +1,7 @@
 """自動學詞：找出使用者改了貼上的哪一段、判斷算不算改字。"""
 
+import pytest
+
 import learn
 
 
@@ -85,6 +87,7 @@ def watch(monkeypatch, reads, here=(), sessions=(), pasted=PASTED, terms=None):
     monkeypatch.setattr(learn, "same_element", lambda a, b: a == b)
     monkeypatch.setattr(learn, "read", lambda el: next(reads, None))
     monkeypatch.setattr(learn, "extract_terms", extract)
+    monkeypatch.setattr(learn, "common_words", lambda words, cfg: set())
     monkeypatch.setattr(vi.history, "add_word", lambda w: True)
     monkeypatch.setattr(vi.history, "add_replacement", lambda a, b: True)
     monkeypatch.setattr(vi.log, "info", lambda msg, *a: out.logs.append(msg % a))
@@ -261,3 +264,99 @@ def test_process_applies_replacements(monkeypatch):
 def test_process_keeps_selected_text_untouched(monkeypatch):
     got = run_process(monkeypatch, "改成正式語氣", "cloud 服務說明", selected="cloud 服務說明")
     assert got["pasted"] == "cloud 服務說明"
+
+
+# ---------- 每一處改動分開判斷（12/25 審查第 19 項：Claude 一直被聽成 Cloud，改了也沒記住） ----------
+
+LONG = "，另外請幫我把上週開會的紀錄也一起整理好"
+CLAUDE = {"dictionary": ["Claude", "怡君", "公假", "規劃"]}
+
+
+def study(monkeypatch, original, edited, terms=(), common=(), cfg=CLAUDE):
+    """terms＝模型挑出的詞，common＝模型認為是日常用詞的詞。"""
+    monkeypatch.setattr(learn, "extract_terms", lambda a, b, c: learn.sort_terms(terms, a, b, c))
+    monkeypatch.setattr(learn, "common_words", lambda words, c: set(words) & set(common))
+    assert learn.looks_like_correction(original, edited)
+    return learn.study(original, edited, cfg)
+
+
+@pytest.mark.parametrize("original, edited", [
+    ("我想用Cloud來寫教案。明天要交。", "我想用Claude來寫教案。明天要交。"),
+    ("我想用Cloud來寫教案。明天要交。", f"我想用Claude來寫教案{LONG}。明天要交。"),  # 另外補一長句
+    ("我想用Cloud。明天要交。", f"我想用Claude{LONG}。明天要交。"),  # 緊接著補
+    (f"我想用Cloud來寫教案{LONG}。明天要交。", "我想用Claude來寫教案。明天要交。"),  # 另外刪一長句
+    ("我要唸的是Claude，但總是變成Cloud，請幫忙。", "我要唸的是Claude，但總是變成Claude，請幫忙。"),  # 已有一個對的
+    ("Cloud很好用，我每天都用cloud。", "Claude很好用，我每天都用Claude。"),  # 只差大小寫的只記一條
+])
+def test_known_name_learned_without_model(monkeypatch, original, edited):
+    new, pairs, _ = study(monkeypatch, original, edited)  # 模型什麼都沒挑出來
+    assert new == [] and pairs == [("Cloud", "Claude")]
+
+
+def test_new_english_name_also_remembers_what_was_heard(monkeypatch):
+    new, pairs, _ = study(monkeypatch, "我用Cloud Code寫教案", "我用Claude Code寫教案", ["Claude Code"])
+    assert new == ["Claude Code"]
+    assert ("Cloud Code", "Claude Code") in pairs
+
+
+def test_new_chinese_name_only_goes_to_dictionary(monkeypatch):
+    # 王小明、王曉明可能是兩個人：第一次只加詞庫
+    new, pairs, _ = study(monkeypatch, "請通知王小明老師", "請通知王曉明老師", ["王曉明"])
+    assert new == ["王曉明"] and pairs == []
+
+
+@pytest.mark.parametrize("original, edited, wrong", [
+    ("我已經交了作業", "我怡君交了作業", "已經"),
+    ("下週有公開要登記", "下週有公假要登記", "公開"),
+])
+def test_everyday_word_is_not_replaced(monkeypatch, original, edited, wrong):
+    new, pairs, skipped = study(monkeypatch, original, edited, common=[wrong])
+    assert new == [] and pairs == [] and skipped[0][0] == wrong
+
+
+def test_everyday_word_not_added_to_dictionary(monkeypatch):
+    new, pairs, _ = study(monkeypatch, "請從入扣進去", "請從入口進去", ["入口"], common=["入口"])
+    assert new == [] and pairs == []
+
+
+def test_rewording_is_not_mishearing(monkeypatch):
+    assert study(monkeypatch, "請幫我check進度", "請幫我規劃進度")[1] == []  # 換成別的詞
+    assert study(monkeypatch, "在視聽室集合", "在視聽教室集合", cfg={"dictionary": ["視聽教室"]})[1] == []  # 只是補字
+
+
+def test_model_offline_still_learns_known_english_name(monkeypatch):
+    def down(*a, **k):
+        raise learn.requests.ConnectionError
+
+    monkeypatch.setattr(learn.requests, "post", down)
+    cfg = {**CLAUDE, "ollama_url": "x", "ollama_model": "x"}
+    assert learn.study("我用Cloud寫", "我用Claude寫", cfg) == ([], [("Cloud", "Claude")], [])
+    assert learn.study("我已經交了", "我怡君交了", cfg)[1] == []  # 問不到是不是日常用詞就不記
+
+
+def test_replacement_leaves_longer_dictionary_words():
+    pairs = [{"from": "Cloud", "to": "Claude"}]
+    assert learn.apply_replacements("檔案在Google Cloud，用cloud整理", pairs, ["Google Cloud"]) == "檔案在Google Cloud，用Claude整理"
+    assert learn.apply_replacements("網站放在Cloudflare", pairs) == "網站放在Cloudflare"
+    both = [{"from": "Cloud Code", "to": "Claude Code"}, *pairs]
+    assert learn.apply_replacements("用Cloud Code和Cloud", both, ["Claude Code"]) == "用Claude Code和Claude"
+
+
+def test_set_replacement_by_hand(tmp_path, monkeypatch):
+    import json
+
+    import history
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"dictionary": ["Claude"], "beep": False}), encoding="utf-8")
+    monkeypatch.setattr(history, "CONFIG_PATH", path)
+    assert history.set_replacement(" Cloud ", "Claude") is None
+    assert history.set_replacement("怕的", "Padlet") is None
+    assert history.set_replacement("cloud", "Claude Code") is None  # 同一個聽錯的寫法：改成新的，不會有兩條
+    assert history.load_replacements() == [{"from": "cloud", "to": "Claude Code"}, {"from": "怕的", "to": "Padlet"}]
+    assert history.set_replacement("克勞德", "Claude", old="cloud") is None  # 修改原本那條
+    assert history.load_replacements()[0] == {"from": "克勞德", "to": "Claude"}
+    for bad in [("", "Claude"), ("Cloud", ""), ("他", "Tom"), ("同樣", "同樣")]:
+        assert history.set_replacement(*bad)
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    assert cfg["beep"] is False and cfg["dictionary"] == ["Claude"] and len(cfg["replacements"]) == 2

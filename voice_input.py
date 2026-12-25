@@ -66,6 +66,7 @@ import winreg  # noqa: E402
 import winsound  # noqa: E402
 from faster_whisper import WhisperModel  # noqa: E402
 from faster_whisper.utils import download_model  # noqa: E402
+import opencc  # noqa: E402
 from opencc import OpenCC  # noqa: E402
 from faster_whisper.vad import VadOptions, get_speech_timestamps  # noqa: E402
 import chunker  # noqa: E402
@@ -94,24 +95,30 @@ def silence_cut(audio):
 # 字幕署名：「字幕志願者 ○○」「字幕製作：○○」「中文字幕由 Amara.org 社群提供」。
 # 只認署名的寫法，正常講到字幕的句子（「字幕的字太小了」「字幕製作要完成」）不受影響
 SUBTITLE_CREDIT = (
-    r"(?:中文)?字幕(?:志願者|志愿者|組|组|由[^，。！？]*提供"
-    r"|(?:製作|制作|提供|翻譯|翻译|校對|校对)?\s*[：:])"
+    r"(?:(?:中文)?字幕(?:志願者|志愿者)[\s：:]+[^，。！？]{1,20}"  # 後面空一格接名字；「字幕志願者請到三樓」不算
+    r"|(?:中文)?字幕由[^，。！？]*(?:Amara\.org[^，。！？]*|社[群區区])提供"
+    # 「字幕製作：貝爾」要在句首或標點後，名字也不會太長
+    r"|(?:^|(?<=[，。！？、\s]))(?:中文)?字幕(?:製作|制作|提供|翻譯|翻译|校對|校对)\s*[：:][^，。！？]{1,10})"
 )
 # 不管多長都一定是幻覺的署名
 HALLUCINATIONS = re.compile(
     r"^[\s，。！？、]*("
-    r"" + SUBTITLE_CREDIT + r".*|.*請不吝點[贊讚].*|.*明鏡與點點.*|.*Amara\.org.*"
+    r"" + SUBTITLE_CREDIT + r"|.*請不吝點[贊讚].*|.*明鏡與點點.*|.*Amara\.org.*"
     r")[\s，。！？、]*$",
     re.IGNORECASE,
 )
 # 影片結尾常見的客套話：整段只有這麼短時才當成幻覺（「感謝大家觀看今天的表演」這種正常句子要留著）
 HALLUCINATION_SHORT = re.compile(
-    r"^[\s，。！？、]*(.*訂閱.*頻道.*|.*感謝.*觀看.*)[\s，。！？、]*$"
+    r"^[\s，。！？、]*((?:請|記得|歡迎)?訂閱(?:我|我們|本)的?頻道|[感謝]謝(?:您|你|大家|各位)?的?(?:觀看|收看))[\s，。！？、]*$"
 )
-SHORT_HALLUCINATION_LEN = 10  # 「請訂閱我的頻道」「感謝您的觀看」都在 10 字內
 # 「謝謝大家」也是 Whisper 在雜音裡常編的話，但老師回訊息也常只說這一句：
 # 錄音裡那一段確實有清楚的人聲就保留，近乎靜音或只有雜音才丟（使用者 12/12 同意）
-THANKS_SHORT = re.compile(r"^[\s，。！？、]*(謝謝大家|謝謝各位|謝謝你們)[\s，。！？、]*$")
+# 其他像署名、像客套話的短句也一樣：「感謝家長來觀看」「記得訂閱均一頻道」「字幕：○○」老師真的會說
+THANKS_SHORT = re.compile(
+    r"^[\s，。！？、]*(謝謝大家|謝謝各位|謝謝你們"
+    r"|(?=.{1,10}[\s，。！？、]*$)(?:.*訂閱.*頻道.*|.*感謝.*觀看.*)"
+    r"|(?:中文)?字幕(?:組|组)?\s*[：:\s]\s*[^，。！？]{1,10})[\s，。！？、]*$"
+)
 CLEAR_SPEECH_VAD = VadOptions(threshold=0.7, min_speech_duration_ms=250, min_silence_duration_ms=100, speech_pad_ms=0)
 CLEAR_SPEECH_SECONDS = 0.5  # 「謝謝大家」正常說約 0.8 秒以上
 
@@ -120,7 +127,7 @@ def is_hallucination(text, spoken=False):
     """整段都是 Whisper 在靜音或雜音時編出來的話。spoken＝這一段確定有清楚的人聲。"""
     return (
         bool(HALLUCINATIONS.match(text))
-        or (len(text.strip()) <= SHORT_HALLUCINATION_LEN and bool(HALLUCINATION_SHORT.match(text)))
+        or bool(HALLUCINATION_SHORT.match(text))
         or (not spoken and bool(THANKS_SHORT.match(text)))
     )
 
@@ -139,7 +146,7 @@ def clearly_spoken(audio, start=0.0, end=None):
 # 「明報」是一般詞，要在句首或標點後才算（「我在看明報的新聞」不受影響）
 HALLUCINATION_TAIL = re.compile(
     r"[\s，、]*("
-    r"" + SUBTITLE_CREDIT + r"[^，。！？]*"
+    r"" + SUBTITLE_CREDIT + r""
     r"|請不吝點[贊讚][^，。！？]*|(?:支持)?明鏡與點點[^，。！？]*"
     r"|(?:[^，。！？]*?)Amara\.org[^，。！？]*|MING PAO[^，。！？]*"
     r"|(?:^|(?<=[。！？，、\s]))明報[^，。！？]*"
@@ -380,7 +387,7 @@ FILLERS = re.compile(r"(^|[，。！？、；\n])\s*(?:嗯+|呃+|(?:恩+|欸+|�
 # 口頭禪「那個」「就是」：只刪句首或標點後、而且後面有停頓（逗號）的，
 # 「那個學生」「就是這本書」這種有意思的不刪（使用者 12/12 決定）
 SPOKEN_FILLERS = re.compile(
-    r"(^|[，。！？、；\n])\s*(?:那個\s*[，、]\s*(?:就是說?\s*[，、]?\s*)?|就是說?\s*[，、]\s*)"
+    r"(^|(?<!這個)[，。！？；\n]|(?<!這個)、)\s*(?:那個\s*[，、]\s*(?:就是說?\s*[，、]?\s*)?|就是說?\s*[，、]\s*)"
 )
 
 # 「下午 3 點」→「下午3點」、「和 PaGamO 練習」→「和PaGamO練習」：中文和英文、數字之間不留空白
@@ -444,6 +451,43 @@ def keep_dictionary_words(text, cc, words):
     for converted in sorted(fixed, key=len, reverse=True):
         text = text.replace(converted, fixed[converted])
     return text
+
+
+def _char_table(name):
+    """OpenCC 的單字對照表裡，轉換後一定會變成別的字的那些字。"""
+    path = Path(opencc.__file__).parent / "dictionary" / name
+    with open(path, encoding="utf-8") as f:
+        rows = [line.rstrip("\n").split("\t") for line in f if "\t" in line]
+    return {key for key, values in rows if key not in values.split()}
+
+
+def _in_big5(ch):
+    try:
+        ch.encode("big5")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+# 一定是簡體的字。范、余、于、里、干 這種繁體也有的字不在裡面；
+# 群、床、秘、峰 這種台灣本來就這樣寫的字（Big5 收得到）也排除，只補回明顯是簡體的
+SIMPLIFIED = {c for c in _char_table("STCharacters.txt") if not _in_big5(c)} | set("与么优体儿听圣坏复宁岭怀怜惊扑扰机构洁洒离触赶")
+TRADITIONAL = _char_table("TSCharacters.txt")  # 一定是繁體的字
+CC_TW = OpenCC("s2tw")  # 只換字，不換用語
+CC_VARIANT = OpenCC("t2tw")  # 繁體異體字：「裏面」→「裡面」、「爲」→「為」
+
+
+def traditional(text, cc, words=()):
+    """簡體轉成台灣繁體；本來就是繁體的句子不動，不然「范老師把文件送到社區」會變成「範老師把檔案送到社群」。"""
+    if not any(c in SIMPLIFIED for c in text):
+        return CC_VARIANT.convert(text)
+    if any(c in TRADITIONAL for c in text):
+        # 繁體句子夾幾個簡體字：只換那幾個字和緊鄰的字（「计划」的「划」繁體也有，要跟著換）
+        converted = CC_TW.convert(text)
+        if len(converted) == len(text):
+            return "".join(new if any(c in SIMPLIFIED for c in text[max(0, i - 1):i + 2]) else old
+                           for i, (old, new) in enumerate(zip(text, converted)))
+    return keep_dictionary_words(cc.convert(text), cc, words)
 
 
 # Whisper／OpenCC 偶爾會產生直排或小型標點，統一換回一般全形標點
@@ -537,8 +581,10 @@ def llm_problem(cfg):
 
 # 不修稿時沒有模型處理口令，「換行」「新段落」由程式直接換掉
 VOICE_BREAKS = [
-    (re.compile(r"[，。、]?\s*(?:新段落|下一段)\s*[，。、]?\s*"), "\n\n"),
-    (re.compile(r"[，。、]?\s*換行\s*[，。、]?\s*"), "\n"),
+    # 「下一段」要在句首或停頓後，「翻到下一段課文」不是口令
+    (re.compile(r"(?:[，。、]?\s*新段落|(?:^|[，。、！？；\s])\s*下一段(?![的課文落話是]))\s*[，。、]?\s*"), "\n\n"),
+    # 「轉換行程」「更換行李」「換行政大樓」裡的「換行」不是口令
+    (re.compile(r"[，。、]?\s*(?<![轉更交兌替變調置退改])換行(?![程李事動政為員業銀星列走])\s*[，。、]?\s*"), "\n"),
 ]
 
 
@@ -1546,7 +1592,7 @@ class VoiceInput:
 
     def to_traditional(self, text):
         """轉成台灣繁體用語，但詞庫裡的詞保留詞庫的寫法。"""
-        return keep_dictionary_words(self.cc.convert(text), self.cc, self.cfg.get("dictionary", []))
+        return traditional(text, self.cc, self.cfg.get("dictionary", []))
 
     def recognize(self, audio, quick=False):
         """呼叫端要先拿到 whisper_lock。quick＝即時預覽：只求快，不寫記錄。"""
@@ -1567,7 +1613,7 @@ class VoiceInput:
         # 先轉成繁體再比對，幻覺句不管出現在哪一段都丟掉
         pieces = [self.to_traditional(s.text).translate(PUNCT_FIX) for s in kept]
         # 「謝謝大家」這類短句要看那一段錄音有沒有清楚的人聲（只在對到時才多跑一次 VAD）
-        spoken = [bool(THANKS_SHORT.match(p)) and not quick and clearly_spoken(audio, s.start, s.end)
+        spoken = [bool(THANKS_SHORT.match(p)) and not is_hallucination(p, True) and not quick and clearly_spoken(audio, s.start, s.end)
                   for p, s in zip(pieces, kept)]
         text = "".join(p for p, ok in zip(pieces, spoken) if not is_hallucination(p, ok)).strip()
         if not text:
@@ -1582,7 +1628,8 @@ class VoiceInput:
             log.info("切掉結尾疑似幻覺的署名（%d 字）", len(text) - len(trimmed))
         if not trimmed or is_hallucination(trimmed, any(spoken)):
             return ""
-        return strip_fillers(trimmed)
+        text = strip_fillers(trimmed)
+        return text if re.search(r"\w", text) else ""  # 只說了「嗯。」：去掉語助詞後只剩標點
 
     def ask_llm(self, mode, text):
         if mode == "english":
@@ -1712,7 +1759,8 @@ class VoiceInput:
             return
         # 改錯對照（從使用者改字學到）：修稿前先換好，修稿模型拿到的就是對的詞；歷史紀錄照實存聽到的原文
         heard, pairs = raw, learn.replacements(self.cfg)
-        raw = learn.apply_replacements(raw, pairs)
+        words = self.cfg.get("dictionary", [])
+        raw = learn.apply_replacements(raw, pairs, words)
         if mode == "cleanup" and app:
             tone = self.cfg.get("app_tones", DEFAULT_APP_TONES).get(app, mode)
             if tone in ("cleanup", "formal", "chat"):  # 手動改設定檔打錯字時照一般聽寫，不要整句失敗
@@ -1768,7 +1816,7 @@ class VoiceInput:
             result = result.removesuffix("。")  # 聊天訊息句尾不打句號，模型常忘記，由程式處理
         if not selected and mode != "ask":
             # 修稿模型可能又改回聽錯的寫法，貼上前再換一次；改寫選取文字時沒被改到的地方要一字不改，不套用
-            result = learn.apply_replacements(result, pairs)
+            result = learn.apply_replacements(result, pairs, words)
         t2 = time.time()
         log.info(
             "模式=%s%s 音訊=%.1fs 辨識=%.2fs 修稿=%.2fs 字數=%d→%d%s",
@@ -1908,17 +1956,12 @@ class VoiceInput:
             if learn.strip_punct(pasted) != learn.strip_punct(edited):  # 只改標點、空白不必提示
                 self.learn_hint("有看到你改字，但改動太大，沒有記下來")
             return
-        new, known = learn.extract_terms(pasted, edited, self.cfg)
+        new, found, skipped = learn.study(pasted, edited, self.cfg)
         added = [t for t in new if history.add_word(t)]
-        pairs = []
-        for right in known:
-            wrong = learn.wrong_form(pasted, edited, right, self.cfg)
-            if wrong and history.add_replacement(wrong, right):
-                pairs.append(f"{wrong} → {right}")
+        pairs = [f"{wrong} → {right}" for wrong, right in found if history.add_replacement(wrong, right)]
         if not added and not pairs:
-            log.info("%s（%s，%s）：有改字，但沒挑出要記的詞（新詞 %d 個、詞庫已有 %d 個）",
-                     tag, app, why, len(new), len(known))
-            self.learn_hint("這個詞已經在詞庫" if known else "有看到你改字，但沒有要記的詞")
+            log.info("%s（%s，%s）：有改字，但沒有要記的詞（日常用詞不自動記 %d 個）", tag, app, why, len(skipped))
+            self.learn_hint(f"「{skipped[0][0]}」是日常用詞，沒有自動記" if skipped else "有看到你改字，但沒有要記的詞")
             return
         log.info("自動學詞（%s，%s）：%s", app, why, "、".join(added + pairs))
         self.announce_learned(added, pairs)

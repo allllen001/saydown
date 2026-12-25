@@ -208,3 +208,62 @@ def test_clearly_spoken_needs_real_speech():
     assert not vi.clearly_spoken(vi.np.zeros(32000, vi.np.float32))
     rng = vi.np.random.default_rng(0)
     assert not vi.clearly_spoken((rng.standard_normal(32000) * 0.01).astype(vi.np.float32))
+
+
+# ---------- 12/25 審查：正常的句子不能被改字或刪掉 ----------
+
+@pytest.mark.parametrize("text", [
+    "請范老師把文件送到社區", "通過申訴程序的比賽項目", "余老師和于主任", "里長來學校", "不要干擾上課", "支持這個對象",
+    "岳飛和郁先生", "平台上的影片", "群組裡的床和秘書", "請郁老師用迴圈計算函數",
+])
+def test_traditional_sentence_unchanged(text):
+    assert recognize([seg(text)]) == text
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("计划书的内容", "計劃書的內容"),
+    ("请大家准时到视听教室", "請大家準時到視聽教室"),
+    ("请把视频传给我", "請把影片傳給我"),  # 整句簡體：照舊換成台灣用語
+    ("請范老師把计划書送到社區", "請范老師把計劃書送到社區"),  # 繁體夾簡體：只換簡體字
+    ("教室裏面為什麼這麼吵", "教室裡面為什麼這麼吵"),
+])
+def test_simplified_still_converted(raw, expected):
+    assert recognize([seg(raw)]) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "字幕組的同學請到三樓", "請把音樂和字幕組合在一起", "這支影片的字幕由五年甲班提供",
+    "請幫我確認字幕：有沒有錯字", "請資訊小組和字幕組的同學放學後留下來", "字幕志願者請到三樓",
+])
+def test_talking_about_subtitles_is_kept(text):
+    assert recognize([seg(text)]) == text
+
+
+@pytest.mark.parametrize("text", ["感謝家長來觀看", "記得訂閱均一頻道", "字幕：放大一點"])
+def test_ambiguous_phrase_kept_only_when_spoken(monkeypatch, text):
+    assert recognize([thanks_seg(text)]) == ""  # 錄音全是 0：當成雜訊幻覺
+    monkeypatch.setattr(vi, "clearly_spoken", lambda audio, start=0.0, end=None: True)
+    assert recognize([thanks_seg(text)]) == text
+
+
+@pytest.mark.parametrize("text", ["感謝您的觀看", "感謝大家觀看", "謝謝觀看", "訂閱我的頻道"])
+def test_video_outro_always_dropped(text):
+    assert vi.is_hallucination(text, True)
+
+
+@pytest.mark.parametrize("text", ["請先轉換行程", "更換行李", "交換行事曆", "兌換行動電源", "換行政大樓", "請翻到下一段課文"])
+def test_voice_breaks_leave_normal_words(text):
+    assert vi.apply_voice_breaks(text) == text
+
+
+def test_voice_breaks_without_punctuation():
+    assert vi.apply_voice_breaks("課本換行水壺") == "課本\n水壺"
+    assert vi.apply_voice_breaks("先到這裡。下一段，明天見") == "先到這裡\n\n明天見"
+
+
+def test_only_filler_is_nothing():
+    assert recognize([seg("嗯。")]) == ""
+
+
+def test_enumeration_keeps_that():
+    assert vi.strip_fillers("這個、那個、每個都要") == "這個、那個、每個都要"

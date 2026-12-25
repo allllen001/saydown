@@ -3,14 +3,16 @@
 做法和 Typeless 一樣：貼上後用 UI Automation 讀目前輸入框的文字，
 之後每 0.5 秒再讀一次，直到送出訊息、輸入框不見了或超過時限。
 離開輸入框、開始下一段口述時先判斷一次，再繼續觀察（回來再改照樣學得到）。
-比對貼上的那一段前後差異，小幅修改（像把「視聽室」改成「視聽教室」）才算改字，
-交給修稿模型挑出被改正的詞，再檢查一次才加入詞庫。整段改寫、補寫新句子都不學。
-改對的詞早就在詞庫裡（加進詞庫也沒用、模型照樣聽錯）時，改記「聽錯的寫法 → 正確寫法」，
-之後辨識結果直接取代。
+比對貼上的那一段前後差異，每一處分開看：小幅修改（像把「視聽室」改成「視聽教室」）才算改字，
+補寫或刪掉的長句子略過，不影響其他地方改對的詞。
+改對的詞早就在詞庫裡時由程式直接比對，其他交給修稿模型挑，再檢查一次。
+新詞加入詞庫；聽錯的寫法另外記成「聽錯的寫法 → 正確寫法」，之後辨識結果直接取代。
+日常用詞（規劃、已經…）不自動收：會占掉專有名詞的位置，記成對照還會改壞別的句子。
 """
 
 import difflib
 import json
+import logging
 import re
 import threading
 
@@ -23,13 +25,12 @@ MAX_CHANGE = 15  # 一處改動最多幾個字還算「改一個詞」（長的�
 POLL_SECONDS = 0.5  # 改完字馬上按 Enter 送出也要讀得到送出前的內容
 
 _local = threading.local()
+log = logging.getLogger("voice_input")
 
 
 def _uia():
     """每條執行緒各自初始化 COM 和 UI Automation。"""
     if getattr(_local, "uia", None) is None:
-        import logging
-
         logging.getLogger("comtypes").setLevel(logging.WARNING)  # 要在 import 前設，載入訊息才不會寫進記錄檔
         import comtypes
         import comtypes.client
@@ -168,16 +169,39 @@ def strip_punct(text):
     return re.sub(r"[\s，。、！？；：,.!?;:「」『』（）()]", "", text)
 
 
+TOKENS = re.compile(r"[A-Za-z0-9]+|\s+|.", re.S)
+CLAUSE_END = re.compile(r"[，。！？；,!?;\n]")
+
+
+def focus(original, edited):
+    """只留下小幅修改的地方：補寫、刪掉或重寫的長段落兩邊都拿掉，其他地方改對的詞才不會跟著被放棄。
+
+    英文整個單字一起比，「Cloud」改成「Claude」是一處，不會拆成幾個字母。
+    """
+    a, b = TOKENS.findall(original), TOKENS.findall(edited)
+    left, right = [], []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        old, new = "".join(a[i1:i2]), "".join(b[j1:j2])
+        if tag == "replace" and max(len(old), len(new)) > MAX_CHANGE:
+            # 改了一個詞又緊接著補一句（「Cloud」→「Claude，另外請…」）：各取第一個標點前的部分
+            old, new = CLAUSE_END.split(old)[0], CLAUSE_END.split(new)[0]
+        if max(len(old), len(new)) <= MAX_CHANGE:
+            left.append(old)
+            right.append(new)
+    return "".join(left), "".join(right)
+
+
 def looks_like_correction(original, edited):
-    """小幅改字才學；整段重寫、只動標點空白、刪掉一大段都不算。"""
+    """有小幅改字才學；整段重寫、只動標點空白、只補寫或刪掉一大段都不算。"""
     a, b = strip_punct(original), strip_punct(edited)
     if a == b or not b:
         return False
-    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
-    # 每一處分開算：一句話裡改好幾個名字（「Cloud→Claude」「Codecs→Codex」…）加起來很多字，但每處都只是一個詞；
-    # 整段重寫會讓相同的部分少於一半，刪掉或補上一大段則會有一處改動特別長
-    changes = [max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag != "equal"]
-    return matcher.ratio() >= 0.5 and max(changes) <= MAX_CHANGE
+    # 整段重寫時，兩邊相同的部分連較短那邊的一半都不到
+    kept = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+    if kept < min(len(a), len(b)) / 2:
+        return False
+    old, new = focus(original, edited)
+    return strip_punct(old) != strip_punct(new)
 
 
 PROMPT = """使用者用語音輸入得到「原句」，再手動改成「改後」。請找出他改正的詞：
@@ -219,11 +243,78 @@ def sort_terms(terms, original, edited, cfg):
     new, old = [], []
     for t in terms:
         t = str(t).strip()
-        # 必須真的是改後才出現的寫法，模型不能自己編
-        if not (2 <= len(t) <= 30 and t in edited and t not in original) or t in new or t in old:
+        # 必須真的是改出來的寫法，模型不能自己編；用次數比，同一段本來就有一個寫對的也學得到
+        if not (2 <= len(t) <= 30 and edited.count(t) > original.count(t)) or t in new or t in old:
             continue
         (old if t in known else new).append(t)
     return new, old
+
+
+def known_terms(original, edited, cfg):
+    """詞庫裡的詞有沒有被改出來：直接比次數，不必靠模型挑。"""
+    return [w for w in cfg.get("dictionary", []) if len(w) >= 2 and edited.count(w) > original.count(w)]
+
+
+COMMON_PROMPT = """判斷每個詞是不是一般人日常說話、寫文章就會用到的普通詞（例如：已經、公開、規劃、入口、可以、上課、比對、不改變）。
+人名、地名、校名、產品名、系統或模組名稱、專業術語、不成詞的錯字都不是普通詞。
+只輸出 JSON 陣列，列出其中的普通詞；都不是就輸出 []。"""
+COMMON_EXAMPLES = [
+    (["已經", "王曉明", "視聽教室", "規劃"], ["已經", "規劃"]),
+    (["黎傑隆", "索書號", "排課系統"], []),
+    (["加油", "進步", "怕的", "閩南語"], ["加油", "進步", "怕的"]),
+]
+
+
+def common_words(words, cfg):
+    """words 裡哪些是日常用詞。問不到模型時全部當成日常用詞：寧可少記，不要改壞別的句子。"""
+    words = list(dict.fromkeys(words))
+    if not words:
+        return set()
+    messages = [{"role": "system", "content": COMMON_PROMPT}]
+    for asked, answer in COMMON_EXAMPLES:
+        messages += [{"role": "user", "content": json.dumps(asked, ensure_ascii=False)},
+                     {"role": "assistant", "content": json.dumps(answer, ensure_ascii=False)}]
+    messages.append({"role": "user", "content": json.dumps(words, ensure_ascii=False)})
+    try:
+        r = requests.post(cfg["ollama_url"], timeout=30, json={
+            "model": cfg["ollama_model"], "messages": messages, "stream": False, "think": False,
+            "keep_alive": "60m", "options": {"temperature": 0, "num_ctx": 8192, "presence_penalty": 0},
+        })
+        r.raise_for_status()
+        found = json.loads(re.search(r"\[.*?\]", r.json()["message"]["content"], re.S).group(0))
+        return {w for w in words if w in found}
+    except Exception:
+        log.exception("判斷日常用詞失敗，這次先不記")
+        return set(words)
+
+
+def same_sound_guess(wrong, right):
+    """自動記對照前的檢查：像不像「聽錯」，而不是改寫成別的詞或把詞補完整。"""
+    if LATIN.search(wrong):
+        # 英文聽錯通常長得像（Cloud／Claude、Codecs／Codex）；換成別的字或中文多半是改寫
+        a, b = wrong.lower(), right.lower()
+        return len(wrong) >= 3 and difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.5
+    rest = iter(right)
+    return not all(ch in rest for ch in wrong)  # 「視聽室」→「視聽教室」只是補字，換掉會動到正常的詞
+
+
+def study(original, edited, cfg):
+    """從一次改字學東西，回傳（要加入詞庫的新詞, [(聽錯, 正確)], 因為是日常用詞而沒記的 [(聽錯, 正確)]）。"""
+    original, edited = focus(original, edited)
+    known = known_terms(original, edited, cfg)
+    try:
+        new, old = extract_terms(original, edited, cfg)
+    except Exception:
+        log.exception("挑出改正的詞失敗，只記詞庫已有的詞")
+        new, old = [], []
+    pairs = []
+    # 中文新詞第一次只加詞庫，加了還聽錯才記對照：「王小明」和「王曉明」可能是兩個人
+    for right in dict.fromkeys([*known, *old, *(w for w in new if LATIN.search(w))]):
+        pairs += [(wrong, right) for wrong in wrong_forms(original, edited, right, cfg) if same_sound_guess(wrong, right)]
+    chinese = [w for w in [*new, *(a for a, _ in pairs)] if not LATIN.search(w)]
+    common = common_words(chinese, cfg)
+    return ([w for w in new if w not in common],
+            [p for p in pairs if p[0] not in common], [p for p in pairs if p[0] in common])
 
 
 LATIN = re.compile(r"[A-Za-z0-9]")
@@ -231,7 +322,14 @@ PUNCT = " \t\r\n，。、！？；：,.!?;:「」『』（）()\"'"
 
 
 def wrong_form(original, edited, term, cfg):
-    """term 在改後的位置對回原句，找出原本被聽成什麼（改錯對照的左邊）；找不到或不適合記就回傳 None。"""
+    """term 原本被聽成什麼；找不到或不適合記就回傳 None。"""
+    found = wrong_forms(original, edited, term, cfg)
+    return found[0] if found else None
+
+
+def wrong_forms(original, edited, term, cfg):
+    """term 在改後的每個位置對回原句，找出原本被聽成哪些寫法（改錯對照的左邊）。"""
+    found = []
     matcher = difflib.SequenceMatcher(None, original, edited, autojunk=False)
     ops = matcher.get_opcodes()
     p = edited.find(term)
@@ -249,10 +347,10 @@ def wrong_form(original, edited, term, cfg):
             while hi < len(original) and LATIN.match(original[hi]) and LATIN.match(original[hi - 1]):
                 hi += 1
             wrong = original[lo:hi].strip(PUNCT)
-            if good_pair(wrong, term, cfg):
-                return wrong
+            if good_pair(wrong, term, cfg) and wrong.lower() not in [w.lower() for w in found]:
+                found.append(wrong)
         p = edited.find(term, p + 1)
-    return None
+    return found
 
 
 def good_pair(wrong, right, cfg):
@@ -262,7 +360,7 @@ def good_pair(wrong, right, cfg):
         return False  # 中文單一個字到處都是，換掉會改壞別的句子
     if wrong in cfg.get("dictionary", []):
         return False
-    return all(r.get("from") != wrong for r in replacements(cfg))
+    return all(r["from"].lower() != wrong.lower() for r in replacements(cfg))  # 套用時不分大小寫
 
 
 def replacements(cfg):
@@ -274,8 +372,11 @@ def replacements(cfg):
     return out
 
 
-def apply_replacements(text, pairs):
-    """把改錯對照套到文字上。英文只換整個單字、不分大小寫；已經是正確寫法的地方不動（跑兩次也不會重複換）。"""
+def apply_replacements(text, pairs, words=()):
+    """把改錯對照套到文字上。英文只換整個單字、不分大小寫；已經是正確寫法的地方不動（跑兩次也不會重複換）。
+
+    words＝詞庫：詞庫裡較長的詞包含聽錯的寫法時也不動，例如詞庫有「Google Cloud」就不會變成「Google Claude」。
+    """
     for r in pairs:
         wrong, right = r["from"], r["to"]
         if LATIN.search(wrong):
@@ -283,6 +384,8 @@ def apply_replacements(text, pairs):
             fix = lambda s, pattern=pattern, right=right: pattern.sub(lambda m: right, s)
         else:
             fix = lambda s, wrong=wrong, right=right: s.replace(wrong, right)
-        parts = text.split(right)
-        text = right.join(fix(part) for part in parts)
+        keep = [right] + [w for w in words if len(w) > len(wrong) and wrong.lower() in w.lower()]
+        # 用括號分組切開：奇數位置是要保留的寫法
+        parts = re.split("(" + "|".join(re.escape(w) for w in sorted(keep, key=len, reverse=True)) + ")", text)
+        text = "".join(part if i % 2 else fix(part) for i, part in enumerate(parts))
     return text

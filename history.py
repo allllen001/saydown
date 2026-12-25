@@ -293,10 +293,32 @@ def add_replacement(wrong, right):
     if not wrong or not right:
         return False
     pairs = load_replacements()
-    if any(r["from"] == wrong for r in pairs):
+    if any(r["from"].lower() == wrong.lower() for r in pairs):  # 套用時不分大小寫，只差大小寫的算同一條
         return False
     save_replacements(pairs + [{"from": wrong, "to": right}])
     return True
+
+
+def set_replacement(wrong, right, old=None):
+    """在詞庫視窗手動新增或修改改錯對照；old＝正在修改的那條的「聽成」。不能存時回傳原因，存好回傳 None。"""
+    wrong, right = wrong.strip(), right.strip()
+    if not wrong or not right:
+        return "兩格都要填"
+    if wrong == right:
+        return "兩格一樣"
+    if len(wrong) < 2:
+        return "只有一個字，會改壞別的句子"
+    item = {"from": wrong, "to": right}
+    same = {wrong.lower(), (old or wrong).lower()}
+    out, placed = [], False
+    for r in load_replacements():
+        if r["from"].lower() not in same:
+            out.append(r)
+        elif not placed:  # 原地取代；和另一條重複時合併成一條
+            out.append(item)
+            placed = True
+    save_replacements(out if placed else out + [item])
+    return None
 
 
 def save_key(key, value):
@@ -505,6 +527,19 @@ def open_dictionary(parent):
     field, entry = glass.entry(row, word)
     field.pack(side="left", fill="x", expand=True)
 
+    # 改錯對照：聽成 A 就換成 B
+    pair_row = tk.Frame(body, bg=PANEL)
+    pair_row.pack(fill="x", pady=(0, 10))
+    heard, correct = tk.StringVar(), tk.StringVar()
+    tk.Label(pair_row, text="聽成", bg=PANEL, fg=glass.MUTED, font=glass.FONT).pack(side="left", padx=(0, 6))
+    heard_field, heard_entry = glass.entry(pair_row, heard, width=6)
+    pair_button = glass.Button(pair_row, "新增", lambda: add_pair(), kind="accent")
+    pair_button.pack(side="right", padx=(8, 0))  # 先放按鈕，視窗窄時才不會被擠掉
+    heard_field.pack(side="left", fill="x", expand=True)
+    tk.Label(pair_row, text="改成", bg=PANEL, fg=glass.MUTED, font=glass.FONT).pack(side="left", padx=6)
+    correct_field, correct_entry = glass.entry(pair_row, correct, width=6)
+    correct_field.pack(side="left", fill="x", expand=True)
+
     bottom = tk.Frame(body, bg=PANEL)
     bottom.pack(fill="x", side="bottom", pady=(10, 0))
     # exportselection=False：在輸入框反白文字時，清單選的詞才不會被取消（不然「刪除這個詞」會沒反應）
@@ -526,12 +561,17 @@ def open_dictionary(parent):
         pairs = load_replacements()
         for w in words:
             box.insert("end", w)
-        # 改錯對照接在詞後面：從改字學到，只能刪除（要改就刪掉讓它重新學）
+        # 改錯對照接在詞後面
         for r in pairs:
             box.insert("end", f"{r['from']} → {r['to']}")
             box.itemconfig("end", fg=glass.MUTED)
         shown["words"], shown["pairs"] = words, pairs
-        count.config(text=f"{len(words)} 個詞、{len(pairs)} 條改錯對照" if pairs else f"{len(words)} 個詞")
+        show_count()
+
+    def show_count():
+        if win.winfo_exists():
+            words, pairs = shown["words"], shown["pairs"]
+            count.config(text=f"{len(words)} 個詞、{len(pairs)} 條對照" if pairs else f"{len(words)} 個詞", fg=glass.MUTED)
 
     shown = {"words": [], "pairs": []}  # 清單目前顯示的內容，用位置分辨是詞還是改錯對照
 
@@ -542,7 +582,33 @@ def open_dictionary(parent):
         i = picked[0] - len(shown["words"])
         return shown["pairs"][i] if i < len(shown["pairs"]) else None
 
-    editing = {"word": None}  # 正在修改的詞；None＝輸入框是新增
+    editing = {"word": None, "pair": None}  # 正在修改的詞、對照的「聽成」；None＝輸入框是新增
+
+    def set_editing_pair(pair):
+        editing["pair"] = pair["from"] if pair else None
+        pair_button.set_text("儲存" if pair else "新增")
+        heard.set(pair["from"] if pair else "")
+        correct.set(pair["to"] if pair else "")
+        if pair:
+            correct_entry.focus_set()
+            correct_entry.select_range(0, "end")
+
+    def add_pair(*_):
+        wrong = heard.get().strip()
+        problem = set_replacement(wrong, correct.get(), editing["pair"])
+        if problem:
+            count.config(text=problem, fg=glass.INK)
+            win.after(3000, show_count)
+            (heard_entry if not wrong or len(wrong) < 2 else correct_entry).focus_set()
+            return
+        set_editing_pair(None)
+        refresh()
+        for i, r in enumerate(shown["pairs"]):
+            if r["from"] == wrong:
+                box.selection_clear(0, "end")
+                box.selection_set(len(shown["words"]) + i)
+                box.see(len(shown["words"]) + i)
+        heard_entry.focus_set()
 
     def set_editing(target):
         editing["word"] = target
@@ -586,7 +652,12 @@ def open_dictionary(parent):
 
     def edit(*_):
         picked = box.curselection()
-        if picked and picked_pair() is None:
+        if not picked:
+            return
+        pair = picked_pair()
+        if pair is not None:
+            set_editing_pair(pair)
+        else:
             set_editing(box.get(picked[0]))
 
     def remove():
@@ -596,6 +667,8 @@ def open_dictionary(parent):
         pair = picked_pair()
         if pair is not None:
             save_replacements([r for r in load_replacements() if r["from"] != pair["from"]])
+            if editing["pair"] == pair["from"]:
+                set_editing_pair(None)
             refresh()
             return
         words = load_dictionary()
@@ -606,8 +679,9 @@ def open_dictionary(parent):
         refresh()
 
     def escape(_):
-        if editing["word"] is not None:
+        if editing["word"] is not None or editing["pair"] is not None:
             set_editing(None)
+            set_editing_pair(None)
         else:
             win.destroy()
 
@@ -616,6 +690,8 @@ def open_dictionary(parent):
     glass.Button(bottom, "刪除", remove, kind="danger").pack(side="right")
     glass.Button(bottom, "修改", edit).pack(side="right", padx=(0, 8))
     entry.bind("<Return>", add)
+    heard_entry.bind("<Return>", lambda e: correct_entry.focus_set())
+    correct_entry.bind("<Return>", add_pair)
     box.bind("<Double-1>", edit)
     box.bind("<Return>", edit)
     box.bind("<Delete>", lambda e: remove())
@@ -885,12 +961,9 @@ def run_window():
                     cfg = json.load(f)
                 if not cfg.get("auto_learn", True) or not learn.looks_like_correction(old, new):
                     return
-                fresh, known = learn.extract_terms(old, new, cfg)
+                fresh, pairs, _ = learn.study(old, new, cfg)
                 added = [t for t in fresh if add_word(t)]
-                for right in known:  # 詞庫已有卻又被聽錯：記成改錯對照
-                    wrong = learn.wrong_form(old, new, right, cfg)
-                    if wrong and add_replacement(wrong, right):
-                        added.append(f"{wrong} → {right}")
+                added += [f"{wrong} → {right}" for wrong, right in pairs if add_replacement(wrong, right)]
             except Exception:
                 return
             if added:

@@ -52,6 +52,7 @@ BLUR_REFRESH = 0.2  # 背後畫面多久重新擷取一次（秒）
 
 BARS = 14
 FONTS = r"C:\Windows\Fonts"
+LONG_WAIT = 5  # 處理超過這麼多秒就顯示等了幾秒，修稿時也可以按 Esc 不等
 FADE = 0.14  # 出現／消失的淡入淡出秒數
 
 
@@ -156,6 +157,7 @@ class Overlay:
         self.state = "hidden"
         self.label = ""
         self.since = 0.0
+        self.can_skip = False  # 處理中能不能按 Esc 不等修稿
         self.hide_at = None
         self.levels = [0.0] * BARS
         self.preview_text = ""
@@ -182,8 +184,9 @@ class Overlay:
         """錄音中即時辨識到的字，顯示在狀態列上方；錄音結束自動清掉。"""
         self.cmds.put(("preview", text, None))
 
-    def processing(self, label):
-        self.cmds.put(("processing", label, None))
+    def processing(self, label, since=None, can_skip=False):
+        """since＝從什麼時候開始等；can_skip＝等久了提示可以按 Esc。"""
+        self.cmds.put(("processing", (label, since, can_skip), None))
 
     def flash(self, label, seconds=1.5):
         """短暫顯示訊息後自動消失，例如錄音太短、沒聽到聲音。"""
@@ -342,8 +345,11 @@ class Overlay:
             return
         self.preview_text = ""
         was_hidden = self.state == "hidden"
+        since = None
+        if state == "processing":
+            label, since, self.can_skip = label
         self.state, self.label = state, label
-        self.since = time.time()
+        self.since = since or time.time()
         self.hide_at = time.time() + seconds if seconds else None
         if state == "recording":
             self.levels = [0.0] * BARS
@@ -527,6 +533,9 @@ class Overlay:
                     self._dot(r, ACCENT, int(90 + 165 * phase)), (cx - r, cy - r - lift)
                 )
             d.text((x0 + int(52 * s), cy), self.label, font=self.f_label, fill=FG + (255,), anchor="lm")
+            if elapsed >= LONG_WAIT:
+                wait = f"{int(elapsed)} 秒" + ("，按 Esc 不等修稿" if self.can_skip else "")
+                d.text((x0 + pw - int(22 * s), cy), wait, font=self.f_label, fill=SUB + (255,), anchor="rm")
         elif self.state == "learned":
             # 綠色圓底白勾，出現時微微彈一下
             pop = 1 + 0.25 * max(0.0, 1 - elapsed / 0.25) * math.sin(min(elapsed, 0.25) / 0.25 * math.pi)

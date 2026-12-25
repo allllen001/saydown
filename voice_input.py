@@ -75,7 +75,7 @@ import history  # noqa: E402
 import icon  # noqa: E402
 import learn  # noqa: E402
 import mousehook  # noqa: E402
-from overlay import Overlay  # noqa: E402
+from overlay import LONG_WAIT, Overlay  # noqa: E402
 
 SAMPLE_RATE = 16000
 PREVIEW_INTERVAL = 0.8  # 錄音中多久更新一次即時預覽（秒）
@@ -90,6 +90,40 @@ def silence_cut(audio):
     """在還沒辨識的錄音裡找停頓當切點，回傳 (切點, 切點前有沒有說話)。"""
     speech = get_speech_timestamps(audio, CHUNK_VAD, sampling_rate=SAMPLE_RATE)
     return chunker.pick_cut(speech, len(audio), CHUNK_MIN_GAP, CHUNK_TAIL_GAP)
+
+
+RETRY_SECONDS = 5  # 錄了這麼久卻沒有文字，多半不是誤觸：再試一次，還是沒有就跳通知
+SOFT_VAD = VadOptions(threshold=0.2)  # 重試時放寬靜音過濾（預設 0.5）
+
+
+def rms(audio):
+    return float(np.sqrt(np.mean(audio**2))) if len(audio) else 0.0
+
+
+def boost(audio):
+    """把很小聲的錄音放大到一般說話的音量，最多 100 倍。"""
+    return np.clip(audio * min(100.0, max(1.0, 0.05 / max(rms(audio), 1e-6))), -1, 1).astype(np.float32)
+
+
+class PolishStopped(Exception):
+    """不等修稿了（使用者按 Esc，或超過時間上限），訊息就是原因。"""
+
+
+STOP = threading.local()  # 修稿執行緒的停止旗標：chat() 每收到一點結果就看一次
+
+
+def polish_limit(mode, chars, cpu=False, loading=False):
+    """修稿最多等幾秒。顯示卡實測每 100 字約 1.5 秒，這裡放寬到 5 秒，再加 20 秒底。"""
+    if cpu:
+        limit = 90 + chars * 0.3
+    else:
+        limit = 20 + chars * 0.05
+    if mode == "ask":
+        limit = max(limit, 180 if cpu else 60)  # 從一句要求寫出整篇內容，長度和說的話無關
+    if mode == "english":
+        limit *= 2  # 先整理再翻譯，要跑兩次
+    return limit + (40 if loading else 0)  # 模型被卸載時要先載入，實測最久 28 秒
+
 
 # Whisper 在靜音或雜音時常見的幻覺句，整句符合就丟掉
 # 字幕署名：「字幕志願者 ○○」「字幕製作：○○」「中文字幕由 Amara.org 社群提供」。
@@ -886,6 +920,11 @@ class VoiceInput:
         self.key_seen = {}  # 每個快捷鍵最後一次收到按下的時間
         self.space_held = False
         self.combo_held = False
+        self.esc_held = False
+        self.polish_box = None  # 修稿中：放進 "skip" 就不等了
+        self.wait_since = 0.0  # 這段話從什麼時候開始處理
+        self.preloading = False  # 正在把修稿模型載進顯示卡
+        self.last = None  # 最近一段錄音，只留在記憶體，供「重新辨識上一段」用
         self.mouse_hook = None
         self.reload_lock = threading.Lock()
         self.stop_lock = threading.Lock()
@@ -901,6 +940,7 @@ class VoiceInput:
                 pystray.MenuItem(lambda _: self.hotkey_summary(), None, enabled=False),
                 pystray.MenuItem("翻譯", pystray.Menu(self.translate_items)),
                 pystray.MenuItem("歷史紀錄", self.open_history, default=True),
+                pystray.MenuItem("重新辨識上一段", self.retry_last, enabled=lambda _: self.last is not None),
                 pystray.MenuItem("設定", self.open_settings),
                 pystray.MenuItem("麥克風", pystray.Menu(self.mic_items)),
                 pystray.MenuItem(
@@ -1158,19 +1198,26 @@ class VoiceInput:
                 return
             if not self.llm_ok:
                 return
-        base = self.cfg["ollama_url"].rsplit("/api/", 1)[0]
         try:
-            loaded = requests.get(base + "/api/ps", timeout=2).json().get("models", [])
-            if any(m.get("name") == self.cfg["ollama_model"] for m in loaded):
+            if self.llm_loaded():
                 return
             t = time.time()
             # 空的對話只載入模型、不產生文字；參數要和修稿相同，否則 Ollama 會再載入一次
-            self.chat({"model": self.cfg["ollama_model"], "messages": [], "keep_alive": "60m"})
+            self.preloading = True
+            try:
+                self.chat({"model": self.cfg["ollama_model"], "messages": [], "keep_alive": "60m"})
+            finally:
+                self.preloading = False
             log.info("修稿模型已卸載，錄音中預先載入 %.1fs", time.time() - t)
         except requests.ConnectionError:
             self.set_llm_ok(False)
         except Exception:
             log.exception("預先載入修稿模型失敗")
+
+    def llm_loaded(self):
+        base = self.cfg["ollama_url"].rsplit("/api/", 1)[0]
+        loaded = requests.get(base + "/api/ps", timeout=2).json().get("models", [])
+        return any(m.get("name") == self.cfg["ollama_model"] for m in loaded)
 
     # ---------- 錄音 ----------
 
@@ -1298,11 +1345,21 @@ class VoiceInput:
         return items
 
     def on_esc(self, event):
-        """錄音中按 Esc 取消；沒在錄音時不攔截，Esc 照常給其他程式用。"""
-        if self.active_mode is None:
+        """錄音中按 Esc 取消；修稿等太久時按 Esc 就不等了。其他時候不攔截，Esc 照常給其他程式用。"""
+        if self.esc_held:  # 剛才那次 Esc，放開前的連發也一併吃掉
+            if event.event_type == keyboard.KEY_UP:
+                self.esc_held = False
+            return False
+        if event.event_type != keyboard.KEY_DOWN:
             return True
-        if event.event_type == keyboard.KEY_DOWN:
+        box = self.polish_box
+        if self.active_mode is not None:
             self.stop_recording(cancel=True)
+        elif box is not None and time.time() - self.wait_since >= LONG_WAIT:  # 浮動列已經提示可以按
+            box.put(("skip", None))
+        else:
+            return True
+        self.esc_held = True
         return False
 
     def start_recording(self, mode, key):
@@ -1475,7 +1532,7 @@ class VoiceInput:
             self.overlay.flash("錄音太短，已略過")
             return
         audio = np.concatenate(frames).flatten()
-        self.jobs.put((mode, audio, selection, chunk))
+        self.jobs.put((mode, audio, selection, chunk, False))
         self.overlay.processing("辨識中")
         self.set_state("processing", "辨識中…")
 
@@ -1538,25 +1595,50 @@ class VoiceInput:
 
     def worker(self):
         while True:
-            mode, audio, selection, chunk = self.jobs.get()
+            mode, audio, selection, chunk, retry = self.jobs.get()
             try:  # 設定檔壞掉不能害這段話沒貼出來
                 self.reload_config()
             except Exception:
                 log.exception("重新讀取設定失敗")
             try:
                 selection.get()
-                self.process(mode, audio, selection.text, selection.app, chunk)
+                heard = self.process(mode, audio, selection.text, selection.app, chunk, retry)
+                if not retry:
+                    self.remember(mode, audio, selection, heard)
             except Exception:
                 log.exception("處理失敗")
-                self.job_state("error", "這段話處理失敗，請再說一次")
-                self.job_overlay().flash("這段話處理失敗，請再說一次", 3)
+                if not retry:
+                    self.remember(mode, audio, selection, True)  # 可能說了很長一段，一定要留著
+                self.job_state("error", "這段話處理失敗，可以重新辨識上一段")
+                self.job_overlay().flash("這段話處理失敗，錄音還留著", 3)
+                self.notify("這段話處理失敗", "錄音還留著：系統匣圖示按右鍵 →「重新辨識上一段」。")
                 continue
             if self.jobs.empty() and self.active_mode is None:
                 self.set_state("idle", "待命中　" + self.hotkey_summary())
 
-    def transcribe(self, audio):
+    def remember(self, mode, audio, selection, heard):
+        """留住最近一段錄音（只在記憶體，關掉程式就沒了）。誤觸的短錄音不要蓋掉前一段。"""
+        if not heard and self.last is not None and len(audio) < RETRY_SECONDS * SAMPLE_RATE:
+            return
+        first = self.last is None
+        self.last = (mode, audio, selection)
+        if first:
+            try:
+                self.icon.update_menu()  # 選單的「重新辨識上一段」從灰色變成可以按
+            except Exception:
+                log.exception("更新系統匣選單失敗")
+
+    def retry_last(self, *_):
+        if self.last is None:
+            return
+        mode, audio, selection = self.last
+        log.info("重新辨識上一段（%.1fs 音訊）", len(audio) / SAMPLE_RATE)
+        self.jobs.put((mode, audio, selection, None, True))
+        self.job_overlay().processing("重新辨識中")
+
+    def transcribe(self, audio, soft=False):
         with self.whisper_lock:
-            return self.recognize(audio)
+            return self.recognize(audio, soft=soft)
 
     def transcribe_job(self, audio, chunk):
         """錄音中已經分段辨識的，只辨識剩下的部分；分段出錯就整段重新辨識。回傳 (文字, 先辨識掉幾段)。"""
@@ -1594,8 +1676,10 @@ class VoiceInput:
         """轉成台灣繁體用語，但詞庫裡的詞保留詞庫的寫法。"""
         return traditional(text, self.cc, self.cfg.get("dictionary", []))
 
-    def recognize(self, audio, quick=False):
-        """呼叫端要先拿到 whisper_lock。quick＝即時預覽：只求快，不寫記錄。"""
+    def recognize(self, audio, quick=False, soft=False):
+        """呼叫端要先拿到 whisper_lock。quick＝即時預覽：只求快，不寫記錄。soft＝放大音量、放寬靜音過濾。"""
+        if soft:
+            audio = boost(audio)
         prompt = self.whisper_prompt()
         # 預覽只解一次、限制長度：Whisper 覺得結果太重複時會換溫度重解最多 6 次，
         # 一次預覽可能卡好幾秒，放開鍵後的完整辨識就得排隊等它
@@ -1605,6 +1689,7 @@ class VoiceInput:
             language="zh",
             initial_prompt=prompt,
             vad_filter=True,
+            vad_parameters=SOFT_VAD if soft else None,
             condition_on_previous_text=False,
             **fast,
         )
@@ -1621,7 +1706,7 @@ class VoiceInput:
                 if pieces:
                     log.info("略過疑似幻覺的辨識結果")
                 else:
-                    log.info("靜音過濾後沒有內容（音量 RMS=%.4f）", float(np.sqrt(np.mean(audio**2))))
+                    log.info("靜音過濾後沒有內容（音量 RMS=%.4f）", rms(audio))
             return ""
         trimmed = HALLUCINATION_TAIL.sub("", text)
         if trimmed != text and not quick:
@@ -1652,7 +1737,6 @@ class VoiceInput:
                 {"role": "assistant", "content": CUT_OUTPUTS[mode]},
                 {"role": "user", "content": f"<原文>\n{text}\n</原文>"},
             ],
-            "stream": False,
             "think": False,
             "keep_alive": "60m",
             "options": {"temperature": 0.2},
@@ -1681,7 +1765,7 @@ class VoiceInput:
         out = ""
         for temperature in (0, 0.6):  # 第一次求穩；混進中文字時換個溫度重翻一次
             out = self.chat({
-                "model": self.cfg["ollama_model"], "messages": messages, "stream": False, "think": False,
+                "model": self.cfg["ollama_model"], "messages": messages, "think": False,
                 "keep_alive": "60m", "options": {"temperature": temperature},
             })
             if translation_ok(out, code):
@@ -1703,7 +1787,6 @@ class VoiceInput:
                 {"role": "assistant", "content": EDIT_EXAMPLE[1]},
                 {"role": "user", "content": user},
             ],
-            "stream": False,
             "think": False,
             "keep_alive": "60m",
             "options": {"temperature": 0.2},
@@ -1728,7 +1811,6 @@ class VoiceInput:
                 {"role": "assistant", "content": ASK_EXAMPLE[1]},
                 {"role": "user", "content": request},
             ],
-            "stream": False,
             "think": False,
             "keep_alive": "60m",
             "options": {"temperature": temperature},
@@ -1737,26 +1819,89 @@ class VoiceInput:
 
     def chat(self, payload, timeout=90):
         payload["options"] = {**LLM_OPTIONS, **payload.get("options", {})}
-        r = requests.post(self.cfg["ollama_url"], json=payload, timeout=timeout)
+        payload["stream"] = True  # 一點一點收，不等了才能中途斷線；一斷線 Ollama 也會停手，不擋下一句
+        r = requests.post(self.cfg["ollama_url"], json=payload, timeout=timeout, stream=True)
         if r.status_code == 400 and "think" in r.text:
             # 不支援思考模式開關的模型，拿掉參數再試一次
-            payload.pop("think")
-            r = requests.post(self.cfg["ollama_url"], json=payload, timeout=timeout)
-        r.raise_for_status()
-        out = r.json()["message"]["content"]
+            payload.pop("think", None)
+            r = requests.post(self.cfg["ollama_url"], json=payload, timeout=timeout, stream=True)
+        out, done = "", False
+        stop = getattr(STOP, "event", None)
+        with r:
+            r.raise_for_status()
+            for line in r.iter_lines():
+                if stop is not None and stop.is_set():
+                    raise PolishStopped("不等了")
+                if not line:
+                    continue
+                part = json.loads(line)
+                if part.get("error"):
+                    raise RuntimeError(part["error"])
+                out += part.get("message", {}).get("content", "")
+                if part.get("done"):
+                    done = True
+                    load = part.get("load_duration", 0) / 1e9
+                    if load > 1:
+                        log.info("修稿模型重新載入 %.1fs", load)
+        if not done:
+            raise RuntimeError("修稿模型中途斷線")
         out = re.sub(r"<think>.*?</think>", "", out, flags=re.S)
         out = re.sub(r"</?(?:原文|選取文字|口述指示)>", "", out)
         return out.strip()
 
-    def process(self, mode, audio, selected="", app="", chunk=None):
-        t0 = time.time()
+    def run_polish(self, work, seconds):
+        """在另一條執行緒修稿，最多等 seconds 秒；使用者按 Esc 或時間到就丟出 PolishStopped。"""
+        box, stop = queue.Queue(), threading.Event()
+
+        def run():
+            STOP.event = stop
+            try:
+                box.put(("done", work()))
+            except Exception as e:
+                box.put(("error", e))
+
+        self.polish_box = box
+        try:
+            threading.Thread(target=run, daemon=True, name="polish").start()
+            kind, value = box.get(timeout=seconds)
+        except queue.Empty:
+            log.warning("修稿超過 %.0f 秒，不等了", seconds)
+            raise PolishStopped("等太久了") from None
+        finally:
+            self.polish_box = None
+            stop.set()
+        if kind == "skip":
+            log.info("使用者按 Esc，不等修稿")
+            raise PolishStopped("已按 Esc")
+        if kind == "error":
+            raise value
+        return value
+
+    def llm_loading(self):
+        """修稿模型還沒載好，這一句要多等一下。"""
+        try:
+            return self.preloading or not self.llm_loaded()
+        except Exception:
+            return True
+
+    def process(self, mode, audio, selected="", app="", chunk=None, retry=False):
+        """辨識、修稿、貼上一段錄音。有辨識到文字回傳 True。retry＝重新辨識上一段：只放進剪貼簿，不自動貼上。"""
+        t0 = self.wait_since = time.time()
         unpolished = False
         raw, early = self.transcribe_job(audio, chunk)
+        seconds = len(audio) / SAMPLE_RATE
+        if not raw and (retry or seconds >= RETRY_SECONDS):
+            raw, early = self.transcribe(audio, soft=True), 0
+            log.info("放大音量再辨識一次：%s", "有文字" if raw else "還是沒有")
         t1 = time.time()
         if not raw:
-            log.info("沒有辨識到內容（%.1fs 音訊）", len(audio) / SAMPLE_RATE)
-            self.job_overlay().flash("沒有聽到說話聲")
-            return
+            log.info("沒有辨識到內容（%.1fs 音訊，音量 %.4f）", seconds, rms(audio))
+            self.job_overlay().flash("沒有聽到說話聲", 3 if seconds >= RETRY_SECONDS else 1.5)
+            if seconds >= RETRY_SECONDS and not retry:
+                self.notify(f"錄了 {seconds:.0f} 秒，但沒有聽到說話聲",
+                            "請檢查麥克風有沒有靜音或選錯（系統匣圖示按右鍵 →「麥克風」）。"
+                            "錄音暫時留著，也可以按右鍵 →「重新辨識上一段」。")
+            return False
         # 改錯對照（從使用者改字學到）：修稿前先換好，修稿模型拿到的就是對的詞；歷史紀錄照實存聽到的原文
         heard, pairs = raw, learn.replacements(self.cfg)
         words = self.cfg.get("dictionary", [])
@@ -1768,7 +1913,7 @@ class VoiceInput:
         polish = self.polishing()
         if polish:
             label = "改寫" if selected else MODES[mode]["label"]
-            self.job_overlay().processing(f"{label}中")
+            self.job_overlay().processing(f"{label}中", t0, True)
             self.job_state("processing", f"{label}中…")
         if not polish:
             # 辨識結果已經轉成台灣繁體、去掉贅字；翻譯和正式語氣都要靠修稿模型，這裡一律照原話貼上
@@ -1782,14 +1927,15 @@ class VoiceInput:
                 mode = "cleanup"  # 歷史紀錄照實記成一般聽寫
         else:
             try:
+                limit = polish_limit(mode, len(selected) + len(raw), self.device == "cpu", self.llm_loading())
                 if selected:
-                    result = self.ask_llm_edit(mode, selected, raw)
+                    result = self.run_polish(lambda: self.ask_llm_edit(mode, selected, raw), limit)
                     source_len = len(selected)
                 elif mode == "ask":
-                    result = self.ask_llm_ask(raw)
+                    result = self.run_polish(lambda: self.ask_llm_ask(raw), limit)
                     source_len = len(raw)
                 else:
-                    result = self.ask_llm(mode, raw)
+                    result = self.run_polish(lambda: self.ask_llm(mode, raw), limit)
                     source_len = len(raw)
                     # 修稿模式下輸出突然變很長，多半是模型開始「回答」原文，改用原文
                     if mode != "english" and len(result) > len(raw) * 2 + 40:
@@ -1797,6 +1943,14 @@ class VoiceInput:
                         result = raw
                 if not result:
                     raise ValueError("修稿模型回傳空白")
+            except PolishStopped as e:
+                if selected:  # 不能拿「改短一點」這種指示蓋掉選取的文字
+                    self.job_overlay().flash(f"沒有改寫（{e}），選取的文字沒有動", 4)
+                    return True
+                unpolished = str(e)
+                result, source_len = apply_voice_breaks(raw), len(raw)
+                if mode in ("english", "ask"):
+                    mode = "cleanup"
             except Exception:
                 # 改寫、Ask、修稿失敗都改成一般聽寫：照原話貼上（有選取文字就取代它，Ctrl+Z 可還原）
                 log.exception("修稿模型失敗，改成一般聽寫")
@@ -1819,17 +1973,23 @@ class VoiceInput:
             result = learn.apply_replacements(result, pairs, words)
         t2 = time.time()
         log.info(
-            "模式=%s%s 音訊=%.1fs 辨識=%.2fs 修稿=%.2fs 字數=%d→%d%s",
-            mode, "＋改寫選取" if selected else "", len(audio) / SAMPLE_RATE,
+            "模式=%s%s 音訊=%.1fs 音量=%.4f 辨識=%.2fs 修稿=%.2fs 字數=%d→%d%s",
+            mode, "＋改寫選取" if selected else "", seconds, rms(audio),
             t1 - t0, t2 - t1, source_len, len(result), f" 錄音中先辨識{early}段" if early else "",
         )
         if self.cfg.get("log_text", False):
             log.info("原文：%s｜選取：%s｜結果：%s", raw, selected, result)
         self.job_overlay().hide()
-        no_input = not selected and not self.focus_is_editable(app)
+        no_input = not retry and not selected and not self.focus_is_editable(app)
         # 預設說完的文字一律留在剪貼簿，貼錯地方或想再貼一次都能按 Ctrl+V
         try:
-            self.paste(result, keep=no_input or self.cfg.get("keep_clipboard", True))
+            if retry:  # 剛點過系統匣選單，游標已經不在原本的地方
+                with CLIPBOARD_LOCK:
+                    clip.set_text(result)
+                self.job_overlay().flash("重新辨識好了：已複製，按 Ctrl+V 貼上", 5)
+                unpolished, polish = None, False
+            else:
+                self.paste(result, keep=no_input or self.cfg.get("keep_clipboard", True))
         except OSError:
             # 剪貼簿被別的程式占住：這句話照樣存進歷史紀錄，使用者可以從那裡複製，不會整句不見
             log.exception("貼上失敗")
@@ -1854,6 +2014,7 @@ class VoiceInput:
                 log.exception("寫入歷史紀錄失敗")
         else:
             self.tidy_history()
+        return True
 
     def tidy_history(self):
         try:

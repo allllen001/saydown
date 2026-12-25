@@ -242,7 +242,8 @@ def run_process(monkeypatch, heard, polished, selected=""):
     overlay = types.SimpleNamespace(processing=lambda *a: None, hide=lambda: None, flash=lambda *a: None)
     me = types.SimpleNamespace(
         cfg={"replacements": [{"from": "cloud", "to": "Claude"}], "auto_learn": False, "history": True},
-        transcribe_job=lambda audio, chunk: (heard, 0),
+        transcribe_job=lambda audio, chunk: (heard, 0), device="cuda", llm_loading=lambda: False,
+        run_polish=lambda work, seconds: work(),
         job_overlay=lambda: overlay, job_state=lambda *a: None, polishing=lambda: True,
         to_traditional=lambda s: s, focus_is_editable=lambda app: True,
         paste=lambda text, keep=False: got.__setitem__("pasted", text),
@@ -250,7 +251,7 @@ def run_process(monkeypatch, heard, polished, selected=""):
     me.ask_llm = lambda mode, raw: got.__setitem__("to_llm", raw) or polished
     me.ask_llm_edit = lambda mode, sel, raw: got.__setitem__("to_llm", raw) or polished
     monkeypatch.setattr(vi.history, "add", lambda mode, app, raw, *a: got.__setitem__("saved", raw))
-    vi.VoiceInput.process(me, "cleanup", [0.0] * 16000, selected=selected)
+    vi.VoiceInput.process(me, "cleanup", vi.np.zeros(16000, vi.np.float32), selected=selected)
     return got
 
 

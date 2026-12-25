@@ -152,7 +152,7 @@ def test_no_hint_when_only_punctuation_changed(monkeypatch):
 def test_hint_when_nothing_worth_learning(monkeypatch):
     out = watch(monkeypatch, ["請通知王小明老師明天下午開會。"])
     assert out.learned == []
-    assert out.hints == ["有看到你改字，但沒有要記的詞"]
+    assert out.hints == ["沒有自動記；是聽錯的話可到詞庫自己加"]
 
 
 def test_known_word_becomes_replacement(monkeypatch):
@@ -308,12 +308,15 @@ def test_new_chinese_name_only_goes_to_dictionary(monkeypatch):
 
 
 @pytest.mark.parametrize("original, edited, wrong", [
-    ("我已經交了作業", "我怡君交了作業", "已經"),
-    ("下週有公開要登記", "下週有公假要登記", "公開"),
+    ("這是公事要登記", "這是公式要登記", "公事"),
+    ("老師在意這件事", "老師再議這件事", "在意"),
 ])
 def test_everyday_word_is_not_replaced(monkeypatch, original, edited, wrong):
-    new, pairs, skipped = study(monkeypatch, original, edited, common=[wrong])
+    new, pairs, skipped = study(monkeypatch, original, edited, common=[wrong],
+                                cfg={"dictionary": ["公式", "再議"]})
     assert new == [] and pairs == [] and skipped[0][0] == wrong
+    # 讀音不同的更早就擋下
+    assert study(monkeypatch, "我已經交了", "我怡君交了", cfg={"dictionary": ["怡君"]})[1:] == ([], [])
 
 
 def test_everyday_word_not_added_to_dictionary(monkeypatch):

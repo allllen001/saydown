@@ -288,14 +288,38 @@ def common_words(words, cfg):
         return set(words)
 
 
+def _sounds(ch):
+    """一個字的所有讀音；捲舌、ㄣㄥ、ㄌㄋ 這些常混的當成一樣。"""
+    from pypinyin import Style, pinyin  # 只有記中文對照時才用到，不拖慢啟動
+
+    out = set()
+    for s in pinyin(ch, style=Style.NORMAL, heteronym=True)[0]:
+        s = re.sub(r"^([zcs])h", r"\1", s)
+        s = re.sub(r"^n(?=.)", "l", s)
+        out.add(re.sub(r"(?<=[aeiou])ng$", "n", s))
+    return out
+
+
+def sounds_alike(a, b):
+    """兩個中文詞是不是每個字讀音都一樣。「陳怡君」改成「林雅婷」是換人，不是聽錯。"""
+    if len(a) != len(b):
+        return False
+    try:
+        return all(x == y or _sounds(x) & _sounds(y) for x, y in zip(a, b))
+    except Exception:
+        log.exception("比對讀音失敗，這次先不記")
+        return False
+
+
 def same_sound_guess(wrong, right):
     """自動記對照前的檢查：像不像「聽錯」，而不是改寫成別的詞或把詞補完整。"""
     if LATIN.search(wrong):
         # 英文聽錯通常長得像（Cloud／Claude、Codecs／Codex）；換成別的字或中文多半是改寫
         a, b = wrong.lower(), right.lower()
         return len(wrong) >= 3 and difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.5
-    rest = iter(right)
-    return not all(ch in rest for ch in wrong)  # 「視聽室」→「視聽教室」只是補字，換掉會動到正常的詞
+    if LATIN.search(right):
+        return True  # 中文聽錯英文（「怕的」→「Padlet」）沒辦法比讀音
+    return sounds_alike(wrong, right)
 
 
 def study(original, edited, cfg):

@@ -421,8 +421,8 @@ EDIT_EXAMPLE = (
 )
 
 # 句首或標點後單獨出現的語助詞，直接刪掉，不靠模型判斷。
-# 恩、欸、ㄜ 也會是詞的開頭（恩師、恩慈、欸乃），後面要接標點或空白才算語助詞
-FILLERS = re.compile(r"(^|[，。！？、；\n])\s*(?:嗯+|呃+|(?:恩+|欸+|ㄜ+)(?=[\s，、。！？；]|$))\s*[，、]?\s*")
+# 恩、欸、ㄜ 也會是詞的開頭（恩師、恩慈、欸乃），後面要接標點或空白才算語助詞；「恩恩」常是小名，不刪
+FILLERS = re.compile(r"(^|[，。！？、；\n])\s*(?:嗯+|呃+|(?:恩|欸+|ㄜ+)(?=[\s，、。！？；]|$))\s*[，、]?\s*")
 
 
 # 口頭禪「那個」「就是」：只刪句首或標點後、而且後面有停頓（逗號）的，
@@ -442,6 +442,18 @@ CJK_LATIN_SPACE = re.compile(
 # 中文旁邊的半形標點換成全形，例如 Whisper 偶爾輸出的「開會,請」
 HALF_PUNCT = {",": "，", "?": "？", "!": "！", ";": "；", ":": "："}
 CJK_HALF_PUNCT = re.compile(r"(?<=[一-鿿])[,?!;:](?!\d)|[,?!;:](?=[一-鿿])")
+
+
+# 改口說「水彩喔不是是彩色筆」，修稿模型常整理成「不是彩色筆」，意思相反；先斷開它就看得懂。
+# 「是不是是…」「不是是非題」「不是是因為…」不是改口，不動
+CORRECTION = re.compile(r"(?<=[^是\s])不是是(?![非因由在不])")
+
+
+def split_correction(text):
+    def fix(m):
+        return ("" if text[m.start() - 1] in "，、。！？；" else "，") + "不是，是"
+
+    return CORRECTION.sub(fix, text)
 
 
 def strip_fillers(text, spaces=True):
@@ -920,7 +932,7 @@ class VoiceInput:
         self.word_use = {}  # 詞庫的詞在歷史紀錄裡各用過幾次
         self.word_use_key = None
         self.history_warned = False  # 歷史紀錄壞掉只通知一次
-        self.config_repaired = None  # 啟動時設定檔壞掉、已經還原："backup" 或 "default"
+        self.config_repaired = None  # 啟動時設定檔壞掉、已經還原：configfile.repair() 的回傳值
         self.last = None  # 最近一段錄音，只留在記憶體，供「重新辨識上一段」用
         self.mouse_hook = None
         self.reload_lock = threading.Lock()
@@ -1041,8 +1053,12 @@ class VoiceInput:
         self.set_state("idle", "待命中　" + self.hotkey_summary())
         log.info("就緒，快捷鍵：%s", self.hotkey_summary())
         if self.config_repaired:
-            how = "已用上一份好的設定還原" if self.config_repaired == "backup" else "沒有備份可用，已改回預設值，詞庫是空的"
-            self.notify("設定檔壞掉了", f"{how}。壞掉的檔案留在 config.broken.json。")
+            if self.config_repaired == "missing":
+                self.notify("設定檔不見了", "已用備份還原，詞庫和設定都回來了。")
+            else:
+                how = ("已用上一份好的設定還原" if self.config_repaired == "backup"
+                       else "沒有備份可用，已改回預設值，詞庫是空的")
+                self.notify("設定檔壞掉了", f"{how}。壞掉的檔案留在 config.broken.json。")
         if downloaded:
             self.notify("Saydown 可以用了", "按住說話鍵說話，放開後文字會貼到游標位置。\n" + self.hotkey_summary())
 
@@ -1745,6 +1761,7 @@ class VoiceInput:
             # 兩段式：先用調好的中文修稿整理（去贅詞、改口、錯字），再單純翻譯。
             # 一步到位時 9B 模型常翻成簡體中文、把「順便翻成英文」當指令照做、星期幾也會翻錯。
             return self.translate(self.ask_llm("cleanup", text), translate_target(self.cfg) or "en")
+        text = split_correction(text)
         system = MODES[mode]["system"]
         terms = llm_terms(self.cfg)
         if terms:
@@ -1933,6 +1950,7 @@ class VoiceInput:
         """辨識、修稿、貼上一段錄音。有辨識到文字回傳 True。retry＝重新辨識上一段：只放進剪貼簿，不自動貼上。"""
         t0 = self.wait_since = time.time()
         unpolished = False
+        copy_only = None  # 不貼上、只放剪貼簿時要顯示的話
         raw, early = self.transcribe_job(audio, chunk)
         seconds = len(audio) / SAMPLE_RATE
         if not raw and (retry or seconds >= RETRY_SECONDS):
@@ -1996,9 +2014,8 @@ class VoiceInput:
                 if not result:
                     raise ValueError("修稿模型回傳空白")
             except PolishStopped as e:
-                if selected:  # 不能拿「改短一點」這種指示蓋掉選取的文字
-                    self.job_overlay().flash(f"沒有改寫（{e}），選取的文字沒有動", 4)
-                    return True
+                if selected:  # 不能拿「改短一點」這種指示蓋掉選取的文字，但說的話也不能不見
+                    selected, copy_only = "", f"選取的文字沒有動，說的話已複製（{e}）"
                 unpolished = str(e)
                 result, source_len = apply_voice_breaks(raw), len(raw)
                 if mode in ("english", "ask"):
@@ -2032,13 +2049,15 @@ class VoiceInput:
         if self.cfg.get("log_text", False):
             log.info("原文：%s｜選取：%s｜結果：%s", raw, selected, result)
         self.job_overlay().hide()
-        no_input = not retry and not selected and not self.focus_is_editable(app)
+        if retry:  # 剛點過系統匣選單，游標已經不在原本的地方
+            copy_only = copy_only or "重新辨識好了：已複製，按 Ctrl+V 貼上"
+        no_input = not copy_only and not selected and not self.focus_is_editable(app)
         # 預設說完的文字一律留在剪貼簿，貼錯地方或想再貼一次都能按 Ctrl+V
         try:
-            if retry:  # 剛點過系統匣選單，游標已經不在原本的地方
+            if copy_only:
                 with CLIPBOARD_LOCK:
                     clip.set_text(result)
-                self.job_overlay().flash("重新辨識好了：已複製，按 Ctrl+V 貼上", 5)
+                self.job_overlay().flash(copy_only, 5)
                 unpolished, polish = None, False
             else:
                 self.paste(result, keep=no_input or self.cfg.get("keep_clipboard", True))
@@ -2189,7 +2208,7 @@ class VoiceInput:
         pairs = [f"{wrong} → {right}" for wrong, right in found if history.add_replacement(wrong, right)]
         if not added and not pairs:
             log.info("%s（%s，%s）：有改字，但沒有要記的詞（日常用詞不自動記 %d 個）", tag, app, why, len(skipped))
-            self.learn_hint(f"「{skipped[0][0]}」是日常用詞，沒有自動記" if skipped else "有看到你改字，但沒有要記的詞")
+            self.learn_hint(f"「{skipped[0][0]}」是日常用詞，沒有自動記" if skipped else "沒有自動記；是聽錯的話可到詞庫自己加")
             return
         # 學到的常是人名，記錄檔只記數量；內容看通知或詞庫視窗
         log.info("自動學詞（%s，%s）：新詞 %d 個、對照 %d 條", app, why, len(added), len(pairs))

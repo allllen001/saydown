@@ -488,7 +488,7 @@ def open_import(parent, on_added):
     events = queue.Queue()
 
     def mark(iid):
-        tree.set(iid, "pick", "✓" if picked[iid] else "")
+        tree.set(iid, "pick", "☑" if picked[iid] else "☐")
 
     def toggle(e):
         iid = tree.identify_row(e.y)
@@ -505,10 +505,13 @@ def open_import(parent, on_added):
 
     def update_count():
         n = sum(picked.values())
-        status.config(text=f"共 {len(picked)} 個候選詞，已勾選 {n} 個")
+        status.config(text=f"點一下要加入的詞：共 {len(picked)} 個，已勾選 {n} 個", fg=glass.MUTED)
 
     def add():
         words = [tree.set(iid, "term") for iid, on in picked.items() if on]
+        if not words:  # 名單裡的名字多半只出現一次，不會預先勾選；直接關掉會以為加好了
+            status.config(text="還沒有勾選：點一下要加入的詞，或按「全選」", fg=glass.DANGER)
+            return
         add_words(reversed(words))  # 清單是出現最多次的在前；詞庫越後面越優先，所以倒過來加
         on_added()
         win.destroy()

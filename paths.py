@@ -4,6 +4,7 @@ r"""程式資源與使用者資料的位置。
 打包成 exe 後程式裝在唯讀的 Program Files，設定、詞庫、歷史、記錄檔改放 %APPDATA%\Saydown。
 """
 
+import json
 import os
 import shutil
 import sys
@@ -23,10 +24,19 @@ CPU_ONLY = (RES / "cpu-only").exists()
 
 
 def ensure_data():
-    """第一次執行時建立資料夾，並用預設設定產生 config.json。"""
+    """第一次執行時建立資料夾，並產生 config.json：有備份（設定檔被誤刪）就用備份，沒有才用預設設定。"""
     DATA.mkdir(parents=True, exist_ok=True)
-    if not CONFIG_PATH.exists():
-        shutil.copyfile(DEFAULT_CONFIG, CONFIG_PATH)
+    if CONFIG_PATH.exists():
+        return
+    backup = CONFIG_PATH.with_name("config.bak.json")
+    try:
+        usable = isinstance(json.loads(backup.read_text(encoding="utf-8-sig")), dict)
+    except (OSError, ValueError):
+        usable = False
+    if usable:
+        # 守護程式、設定視窗也可能先跑到這裡；留個記號，主程式啟動時才知道要通知（configfile.repair）
+        CONFIG_PATH.with_name("config.restored").touch()
+    shutil.copyfile(backup if usable else DEFAULT_CONFIG, CONFIG_PATH)
 
 
 def command(role):

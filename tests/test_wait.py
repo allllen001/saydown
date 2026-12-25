@@ -196,8 +196,9 @@ def test_skip_pastes_raw(monkeypatch):
 
 def test_skip_keeps_selected_text(monkeypatch):
     out = flow(monkeypatch, stop="等太久了", selected="原本選取的一段文字")
-    assert out.pasted == [] and out.saved == 0  # 不能用「改短一點」蓋掉原文
-    assert "沒有動" in out.flashes[0]
+    assert out.pasted == []  # 不能用「改短一點」蓋掉原文
+    assert len(out.copied) == 1 and out.saved == 1 and out.result  # 說的話也不能不見
+    assert len(out.flashes) == 1 and "沒有動" in out.flashes[0] and "已複製" in out.flashes[0]
 
 
 def test_long_silence_tries_again_then_notifies(monkeypatch):

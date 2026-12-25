@@ -21,3 +21,4 @@ __pycache__/
 build/
 dist/
 build_log.txt
+config.restored

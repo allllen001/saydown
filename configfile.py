@@ -96,7 +96,8 @@ def change(edit, path=None):
 
 def repair(path=None):
     """啟動時檢查設定檔。正常就更新備份、回傳 None；壞掉就把壞檔留成 config.broken.json，
-    用備份還原（回傳 "backup"），沒有可用的備份才用預設值（回傳 "default"）。"""
+    用備份還原（回傳 "backup"），沒有可用的備份才用預設值（回傳 "default"）。
+    設定檔不見、已經由 paths.ensure_data() 用備份補回來時回傳 "missing"。"""
     path = path or paths.CONFIG_PATH
     with lock():
         try:
@@ -110,6 +111,10 @@ def repair(path=None):
                 same = False
             if not same:
                 _backup(path, cfg)
+            mark = path.with_name("config.restored")
+            if mark.exists():
+                mark.unlink(missing_ok=True)
+                return "missing"
             return None
         try:
             cfg, how = read(backup_path(path)), "backup"

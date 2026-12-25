@@ -50,7 +50,7 @@ a = Analysis(
     ],
     hiddenimports=[
         "voice_input", "configfile", "changelog", "chunker", "history", "settings", "saydown_guard", "glass", "importer", "learn", "apps",
-        "pystray._win32", "pypdf",
+        "pystray._win32", "pypdf", "pypinyin",
         "hf_xet",  # 第一次下載語音模型走 Xet 比一般 HTTP 快；huggingface_hub 用 importlib 找它，PyInstaller 看不到
         *collect_submodules("comtypes", filter=lambda name: ".test" not in name),
     ],

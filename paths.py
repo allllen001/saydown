@@ -30,7 +30,7 @@ def ensure_data():
 
 
 def command(role):
-    """啟動 Saydown 某個部分（main／guard／history／settings）的命令列。"""
+    """啟動 Saydown 某個部分（main／guard／history／dictionary／settings／changelog）的命令列。"""
     if FROZEN:
         return [sys.executable, f"--{role}"]
     script = {"main": "voice_input.py", "guard": "saydown_guard.py", "dictionary": "history.py"}.get(role, f"{role}.py")

@@ -72,6 +72,9 @@ def main():
     elif role == "--dictionary":
         import history
         history.run_dictionary()
+    elif role == "--changelog":
+        import changelog
+        changelog.run_window()
     elif role == "--settings":
         import settings
         settings.run_window()

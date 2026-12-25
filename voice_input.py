@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 import paths  # noqa: E402
-from version import __author__, __version__  # noqa: E402
+from version import __version__  # noqa: E402
 
 APP_NAME = "Saydown"
 paths.ensure_data()
@@ -947,7 +947,7 @@ class VoiceInput:
                 pystray.MenuItem("開啟設定檔", lambda: os.startfile(CONFIG_PATH)),
                 pystray.MenuItem("開啟記錄檔", lambda: os.startfile(LOG_PATH)),
                 pystray.MenuItem(
-                    f"{APP_NAME} {__version__}{' CPU 版' if paths.CPU_ONLY else ''} · {__author__}", None, enabled=False
+                    f"{APP_NAME} {__version__}{' CPU 版' if paths.CPU_ONLY else ''} · 更新紀錄", self.open_changelog
                 ),
                 pystray.MenuItem("結束", self.quit),
             ),
@@ -1336,6 +1336,9 @@ class VoiceInput:
 
     def open_dictionary(self, *_):
         self.open_window("dictionary")
+
+    def open_changelog(self, *_):
+        self.open_window("changelog")
 
     def open_settings(self, *_):
         self.open_window("settings")

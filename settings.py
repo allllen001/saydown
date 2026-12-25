@@ -5,6 +5,7 @@ import sys
 
 import requests
 
+import changelog
 import configfile
 import history
 import paths
@@ -154,8 +155,11 @@ def run_window():
     head = tk.Frame(page, bg=BG)
     head.pack(fill="x", padx=22, pady=(16, 2))
     tk.Label(head, text="設定", bg=BG, fg=INK, font=glass.TITLE).pack(side="left")
+    # 版本放最上面：1080 高的螢幕上最下面要捲動才看得到
+    glass.Button(head, "更新紀錄", lambda: changelog.open_window(root), bg=BG).pack(side="right", padx=(10, 0))
+    tk.Label(head, text=changelog.summary(), bg=BG, fg=MUTED, font=FONT).pack(side="right", pady=(4, 0))
     status = tk.Label(head, bg=BG, fg=ACCENT, font=glass.FONT_BOLD)
-    status.pack(side="right", pady=(8, 0))
+    status.pack(side="left", padx=(12, 0), pady=(8, 0))
 
     def saved(**fields):
         try:

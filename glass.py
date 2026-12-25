@@ -107,6 +107,11 @@ def fit(win, width, height, x=None, y=None, near=None):
     return w, h
 
 
+def _colorref(color):
+    """"#rrggbb" → Windows 的 0x00BBGGRR。"""
+    return int(color[5:7] + color[3:5] + color[1:3], 16)
+
+
 def apply(win):
     """把 Tk／Toplevel 視窗變成白色毛玻璃。"""
     win.configure(bg=KEY)
@@ -121,6 +126,12 @@ def apply(win):
         data = _CompositionData(19, ctypes.cast(ctypes.byref(accent), ctypes.c_void_p), ctypes.sizeof(accent))
         if ctypes.windll.user32.SetWindowCompositionAttribute(hwnd, ctypes.byref(data)):
             win.attributes("-transparentcolor", KEY)
+        # 壓克力會讓標題列變成白底配白按鈕，看不到最小化、放大、關閉，所以標題列改用實心淺灰配深色字。
+        # 20＝不用深色模式（按鈕才是深色）、35＝標題列底色、36＝標題文字，顏色格式 0x00BBGGRR；
+        # 35、36 要 Windows 11 才有，舊版會回傳錯誤碼，不影響使用。
+        for attr, value in ((20, 0), (35, _colorref(KEY)), (36, _colorref(INK))):
+            value = ctypes.c_int(value)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), attr, ctypes.byref(value), 4)
     except Exception:
         pass  # 沒有壓克力就維持淺灰底色
 
@@ -321,6 +332,8 @@ def scroll_page(root, bg=KEY):
         canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), max(need, room)))
 
     def wheel(e):
+        if e.widget.winfo_toplevel() is not root.winfo_toplevel():  # 滑鼠在另外開的視窗上（更新紀錄）
+            return
         if canvas.yview() != (0.0, 1.0) and e.widget.winfo_class() != "Treeview":  # 清單自己會捲
             canvas.yview_scroll(int(-e.delta / 120), "units")
 

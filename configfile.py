@@ -47,6 +47,22 @@ def read(path=None):
         cfg = json.load(f)
     if not isinstance(cfg, dict):
         raise ValueError("設定檔的內容不是設定（最外層要是 { }）")
+    return _tidy(cfg)
+
+
+def _tidy(cfg):
+    """清單和對照類的欄位手動改壞時（例如寫成 null）改用預設值，不要讓快捷鍵或辨識整個失敗。"""
+    words = cfg.get("dictionary")
+    if isinstance(words, str):
+        words = [words]
+    if "dictionary" in cfg:
+        cfg["dictionary"] = [w for w in words if isinstance(w, str) and w.strip()] if isinstance(words, list) else []
+    if "replacements" in cfg and not isinstance(cfg["replacements"], list):
+        cfg["replacements"] = []
+    for key in ("hotkeys", "app_tones"):
+        if key in cfg and not isinstance(cfg[key], dict):
+            with open(paths.DEFAULT_CONFIG, encoding="utf-8") as f:
+                cfg[key] = json.load(f).get(key, {})
     return cfg
 
 

@@ -1166,12 +1166,12 @@ class VoiceInput:
 
     def count_word_use(self):
         """詞庫改了、或換了一天，就重算每個詞用過幾次。在背景算，不拖慢辨識。"""
-        words = tuple(self.cfg.get("dictionary", []))
-        key = (time.strftime("%Y%m%d"), words)
-        if key == self.word_use_key:
-            return
-        self.word_use_key = key  # 算失敗也不要每秒重試
         try:
+            words = tuple(self.cfg.get("dictionary", []))
+            key = (time.strftime("%Y%m%d"), words)
+            if key == self.word_use_key:
+                return
+            self.word_use_key = key  # 算失敗也不要每秒重試
             self.word_use = history.word_counts(words)
         except Exception:
             log.exception("計算詞庫使用次數失敗，照加入的先後排")

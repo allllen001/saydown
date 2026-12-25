@@ -437,7 +437,7 @@ def text_box(parent, height=4, bg=CARD):
     field.configure(height=int(height * 22 * scale(parent)))  # 畫布預設很高，會把下方按鈕擠掉
     t = tk.Text(field.body, height=height, wrap="word", font=(FONT_NAME, 11), bg=FIELD, fg=INK, relief="flat",
                 bd=0, padx=2, pady=2, highlightthickness=0, selectbackground=ACCENT_SOFT, selectforeground=INK,
-                insertbackground=INK)
+                insertbackground=INK, undo=True)  # Ctrl+Z；換內容時呼叫端要 edit_reset()
     t.pack(fill="both", expand=True)
     field.watch(t)
     return field, t

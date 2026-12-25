@@ -626,10 +626,13 @@ def open_dictionary(parent, alone=False):
     row = tk.Frame(body, bg=PANEL)
     row.pack(fill="x", pady=(0, 10))
     word = tk.StringVar()
+    tk.Label(row, text="新詞", bg=PANEL, fg=glass.MUTED, font=glass.FONT).pack(side="left", padx=(0, 6))
     field, entry = glass.entry(row, word)
     field.pack(side="left", fill="x", expand=True)
 
     # 改錯對照：聽成 A 就換成 B
+    tk.Label(body, text="一直聽錯的詞：填聽成什麼、要改成什麼", bg=PANEL, fg=glass.MUTED, font=glass.FONT,
+             anchor="w").pack(fill="x", pady=(0, 4))
     pair_row = tk.Frame(body, bg=PANEL)
     pair_row.pack(fill="x", pady=(0, 10))
     heard, correct = tk.StringVar(), tk.StringVar()
@@ -651,6 +654,7 @@ def open_dictionary(parent, alone=False):
     box.configure(yscrollcommand=scroll.set)
     scroll.pack(side="right", fill="y")
     box.pack(fill="both", expand=True)
+    empty = tk.Label(box, text="把學生、同事的名字加進來，\n比較不會聽錯", bg=PANEL, fg=glass.MUTED, font=glass.FONT)
     count = tk.Label(bottom, bg=PANEL, fg=glass.MUTED, font=glass.FONT)
     count.pack(side="left")
     tk.Frame(win, bg=BG, height=int(14 * sc)).pack(fill="x")
@@ -668,6 +672,10 @@ def open_dictionary(parent, alone=False):
             box.insert("end", f"{r['from']} → {r['to']}")
             box.itemconfig("end", fg=glass.MUTED)
         shown["words"], shown["pairs"] = words, pairs
+        if words or pairs:
+            empty.place_forget()
+        else:
+            empty.place(relx=0.5, rely=0.4, anchor="center")
         show_count()
 
     def show_count():
@@ -860,7 +868,7 @@ def run_window():
     root.title("Saydown・歷史紀錄")
     sc = glass.scale(root)
     w, h = glass.fit(root, 1040 * sc, 640 * sc)
-    root.minsize(min(int(780 * sc), w), min(int(480 * sc), h))
+    root.minsize(min(int(800 * sc), w), min(int(480 * sc), h))
     glass.apply(root)
     glass.style(root)
     BG, PANEL, INK, MUTED, ACCENT, FONT = glass.KEY, glass.CARD, glass.INK, glass.MUTED, glass.ACCENT, glass.FONT
@@ -907,7 +915,7 @@ def run_window():
     # 右：細節
     right_card = glass.Card(body, expand=True)
     right = right_card.body
-    body.add(right_card, minsize=int(300 * sc))
+    body.add(right_card, minsize=int(330 * sc))  # 下方三顆按鈕剛好放得下
     head = tk.Frame(right, bg=PANEL)
     head.pack(fill="x")
     meta = tk.Label(head, bg=PANEL, fg=MUTED, font=FONT, anchor="w", justify="left")
@@ -922,10 +930,11 @@ def run_window():
     # 按鈕先放：視窗矮的時候（筆電、高縮放）被擠掉的是文字框，不是按鈕
     buttons = tk.Frame(right, bg=PANEL)
     buttons.pack(fill="x", side="bottom", pady=(8, 0))
-    status = tk.Label(right, bg=PANEL, fg=ACCENT, font=FONT, anchor="w")
-    status.pack(fill="x", side="bottom", pady=(8, 0))
+    foot = tk.Frame(right, bg=PANEL)  # 狀態文字，右邊是「復原」：和三顆按鈕排同一列時，視窗一窄就被擠掉
+    foot.pack(fill="x", side="bottom", pady=(8, 0))
+    status = tk.Label(foot, bg=PANEL, fg=ACCENT, font=FONT, anchor="w")
 
-    _, result_box = section("結果")
+    _, result_box = section("結果（可以直接改，會自動存）")
     raw_field, raw_box = section("原始辨識")
     sel_label = glass.section(right, "選取的原文", bg=PANEL)
     sel_field, sel_box = glass.text_box(right, height=3)
@@ -996,6 +1005,7 @@ def run_window():
         box.config(state="normal")
         box.delete("1.0", "end")
         box.insert("1.0", text)
+        box.edit_reset()  # Ctrl+Z 不能倒回別筆紀錄的內容
         if box is not result_box:  # 結果可以直接改，改完存回紀錄
             box.config(state="disabled")
 
@@ -1040,9 +1050,15 @@ def run_window():
         status.config(text="已複製")
         root.after(1500, lambda: status.config(text=""))
 
-    deleted = []  # 這次開視窗後刪掉的，「復原」從最後刪的開始一筆一筆放回去
+    # 這次開視窗後刪掉的 ("刪除", 整筆)、改過的 ("修改", id, 改之前的結果)，「復原」從最後一個動作開始倒回去
+    done = []
+
+    def remember(action):
+        done.append(action)
+        undo_button.pack(side="right", before=status)
 
     def delete():
+        save_edit()  # 改到一半就按刪除：先存，復原回來才是改好的
         r = current()
         if r is None:
             return
@@ -1050,31 +1066,44 @@ def run_window():
         index = tree.index(sel[0]) if sel else 0
         row = delete_row(db, r["id"])
         if row is not None:
-            deleted.append(row)
+            remember(("刪除", row))
         load()
         children = tree.get_children()
         if children:  # 選到原本下一筆，連續刪除時不會跳回最上面
             nxt = children[min(index, len(children) - 1)]
             select(nxt)
             tree.see(nxt)
-        status.config(text="已刪除一筆" + (f"，還可以復原 {len(deleted)} 筆" if len(deleted) > 1 else ""))
-        if deleted:
-            undo_button.pack(side="right")
+        status.config(text="已刪除一筆" + (f"，還可以復原 {len(done)} 次" if len(done) > 1 else ""))
 
     def undo():
-        if not deleted:
+        r = current()
+        if unsaved(r):  # 還沒存的修改就是最後一個動作
+            show(r)
+            flash("已復原")
             return
-        new_id = restore_row(db, deleted[-1])
-        deleted.pop()  # 放回去成功才拿掉，資料庫忙線時還可以再按一次
-        if not deleted:
+        if not done:
+            return
+        action = done[-1]
+        if action[0] == "刪除":
+            row_id = restore_row(db, action[1])
+            # 放回去的紀錄換了新的 id，更早的修改要跟著換，才找得到同一筆
+            done[:] = [("修改", row_id, a[2]) if a[0] == "修改" and a[1] == action[1]["id"] else a for a in done]
+        else:
+            row_id = action[1]
+            db.execute("UPDATE history SET result_text = ? WHERE id = ?", (action[2], row_id))
+            db.commit()
+        done.pop()  # 成功才拿掉，資料庫忙線時還可以再按一次
+        if not done:
             undo_button.pack_forget()
+        shown["id"] = None  # 畫面上是改過的內容，不能再被當成修改存回去
         load()
         for iid, r in rows.items():
-            if r["id"] == new_id:
+            if r["id"] == row_id:
                 select(iid)
                 tree.see(iid)
+                show(r)
                 break
-        flash("已復原" + (f"，還可以復原 {len(deleted)} 筆" if deleted else ""))
+        flash("已復原" + (f"，還可以復原 {len(done)} 次" if done else ""))
 
     glass.Button(buttons, "複製結果", lambda: copy("result_text"), kind="accent").pack(side="left")
     glass.Button(buttons, "複製原始辨識", lambda: copy("raw_text")).pack(side="left", padx=8)
@@ -1095,12 +1124,16 @@ def run_window():
         root.after(2000, lambda: status.config(text=""))
 
     glass.Button(buttons, "加入詞庫", add_selected_word).pack(side="left")
-    undo_button = glass.Button(buttons, "復原", undo)  # 刪除後才出現，關視窗前都可以按
+    undo_button = glass.Button(foot, "復原", undo)  # 刪除或改過結果才出現，關視窗前都可以按
+    status.pack(side="left", fill="x", expand=True)
     glass.Button(head, "刪除", delete, kind="danger").pack(side="right", before=meta)
 
     def flash(text, ms=2500):
         status.config(text=text)
         root.after(ms, lambda: status.config(text="") if status.cget("text") == text else None)
+
+    def unsaved(r):
+        return r is not None and r["id"] == shown["id"] and result_box.get("1.0", "end-1c") != r["result_text"]
 
     def save_edit(_=None):
         """結果框改完（離開文字框或換一筆）就存回紀錄，並把改正的詞加入詞庫。"""
@@ -1113,6 +1146,7 @@ def run_window():
             return
         db.execute("UPDATE history SET result_text = ? WHERE id = ?", (new, old_row["id"]))
         db.commit()
+        remember(("修改", old_row["id"], old))
         refresh_row(old_row["id"])
         flash("已儲存修改")
 
@@ -1182,8 +1216,19 @@ def run_window():
         save_edit()  # 改到一半按 Esc 或關閉視窗，改的內容不能不見
         root.destroy()
 
+    def escape(_):
+        """正在改結果時，第一下 Esc 只存檔（還能按「復原」），第二下才關視窗。"""
+        r = current()
+        if root.focus_get() is result_box and unsaved(r):
+            save_edit()
+            if not result_box.get("1.0", "end-1c").strip():  # 清成空白不會存，放回原本的
+                show(r)
+            tree.focus_set()
+        else:
+            close()
+
     root.protocol("WM_DELETE_WINDOW", close)
-    root.bind("<Escape>", close)
+    root.bind("<Escape>", escape)
     load()
     poll()
     entry.focus_set()

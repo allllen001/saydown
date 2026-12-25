@@ -360,3 +360,21 @@ def test_set_replacement_by_hand(tmp_path, monkeypatch):
         assert history.set_replacement(*bad)
     cfg = json.loads(path.read_text(encoding="utf-8"))
     assert cfg["beep"] is False and cfg["dictionary"] == ["Claude"] and len(cfg["replacements"]) == 2
+
+
+def test_log_has_counts_not_words(monkeypatch):
+    out = watch(monkeypatch, [EDITED, ""])
+    assert out.learned == ["王曉明"]
+    assert not any("王曉明" in m for m in out.logs)
+    assert "新詞 1 個、對照 0 條" in out.logs[-1]
+
+
+def test_history_off_still_clears_expired(monkeypatch):
+    import types
+
+    import voice_input as vi
+
+    calls = []
+    monkeypatch.setattr(vi.history, "tidy", calls.append)
+    vi.VoiceInput.tidy_history(types.SimpleNamespace(cfg={"history": False, "history_keep_days": 7}))
+    assert calls == [7]

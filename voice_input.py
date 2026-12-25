@@ -1715,7 +1715,7 @@ class VoiceInput:
         invented = date_words(result) - date_words(request)
         if invented:
             # 9B 模型偶爾會把「下週一」寫成「本週五」，日期錯了比沒寫更糟，換成最保守的設定重寫一次
-            log.info("Ask 結果出現原話沒有的日期 %s，重寫一次", "、".join(sorted(invented)))
+            log.info("Ask 結果出現原話沒有的日期（%d 個），重寫一次", len(invented))
             result = self._ask_once(request, 0.0)
         return result
 
@@ -1852,6 +1852,14 @@ class VoiceInput:
                 )
             except Exception:
                 log.exception("寫入歷史紀錄失敗")
+        else:
+            self.tidy_history()
+
+    def tidy_history(self):
+        try:
+            history.tidy(number(self.cfg, "history_keep_days", 30))
+        except Exception:  # 例如歷史紀錄視窗正在讀：下次再清
+            log.exception("清除過期的歷史紀錄失敗")
 
     def focus_is_editable(self, app):
         """游標在不在輸入框；終端機讀不出來但一定能貼，判斷失敗也當作在輸入框（照舊還原剪貼簿）。"""
@@ -1963,7 +1971,8 @@ class VoiceInput:
             log.info("%s（%s，%s）：有改字，但沒有要記的詞（日常用詞不自動記 %d 個）", tag, app, why, len(skipped))
             self.learn_hint(f"「{skipped[0][0]}」是日常用詞，沒有自動記" if skipped else "有看到你改字，但沒有要記的詞")
             return
-        log.info("自動學詞（%s，%s）：%s", app, why, "、".join(added + pairs))
+        # 學到的常是人名，記錄檔只記數量；內容看通知或詞庫視窗
+        log.info("自動學詞（%s，%s）：新詞 %d 個、對照 %d 條", app, why, len(added), len(pairs))
         self.announce_learned(added, pairs)
 
     def learn_hint(self, text):
@@ -1997,6 +2006,7 @@ class VoiceInput:
         # 以前載完才開始跳，守護程式會把下載中的 Saydown 當成卡住，每 3 分鐘砍掉重開
         threading.Thread(target=self.watch_config, daemon=True).start()
         threading.Thread(target=self.load_models, daemon=True).start()
+        threading.Thread(target=self.tidy_history, daemon=True).start()
         self.icon.run()
 
 
@@ -2019,6 +2029,35 @@ def ensure_ollama():
             time.sleep(3)
 
 
+LOG_LIMIT, LOG_KEEP = 1_000_000, 500_000  # 記錄檔超過約 1 MB 就只留最後約 0.5 MB
+# 1.2.4 以前會把學到的詞（常是人名）和口述裡的日期寫進記錄檔
+OLD_LOG_CONTENT = re.compile(
+    r"(自動學詞（[^）\r\n]*）：)(?!新詞 \d+ 個、對照 |（內容已清除）)[^\r\n]*|(Ask 結果出現原話沒有的日期) [^\r\n]*"
+)
+
+
+def clean_log(path):
+    """啟動時整理記錄檔：拿掉舊版寫進去的詞，太大時只留最近的部分。
+
+    守護程式也開著同一個檔案，Windows 不能改名或刪除，所以在原檔案裡改寫。
+    """
+    try:
+        with open(path, "r+b") as f:
+            data = f.read()
+            new = data
+            if len(new) > LOG_LIMIT:
+                new = new[-LOG_KEEP:]
+                new = new[new.find(b"\n") + 1:]  # 從完整的一行開始
+            text = new.decode("utf-8", "surrogateescape")
+            new = OLD_LOG_CONTENT.sub(lambda m: (m[1] or m[2]) + "（內容已清除）", text).encode("utf-8", "surrogateescape")
+            if new != data:
+                f.seek(0)
+                f.write(new)
+                f.truncate()
+    except OSError:
+        log.exception("整理記錄檔失敗")
+
+
 def log_crashes():
     """pythonw 沒有主控台，程式突然消失時什麼都不會留下；把未處理的錯誤和底層崩潰都寫進記錄檔。"""
     import faulthandler
@@ -2035,6 +2074,7 @@ def log_crashes():
 def main():
     ensure_single_instance()
     log_crashes()
+    clean_log(LOG_PATH)
     log.info("啟動 %s %s", APP_NAME, __version__)
     try:
         config = load_config()

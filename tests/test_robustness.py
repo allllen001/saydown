@@ -127,3 +127,34 @@ def test_wait_until_read(monkeypatch):
     monkeypatch.setattr(clip.time, "sleep", lambda s: None)
     clip.wait_until_read()
     assert next(calls, "done") == "done"
+
+
+# ---------- 記錄檔不寫學到的詞（12/25 審查第 5 項） ----------
+
+def test_clean_log_removes_learned_words(tmp_path):
+    path = tmp_path / "x.log"
+    keep = "2026-12-25 INFO 自動學詞（claude.exe，送出訊息）：新詞 1 個、對照 0 條\r\n"
+    path.write_bytes((
+        "2026-12-13 INFO 自動學詞（claude.exe，離開輸入框）：王小虛、怕的 → Padlet\r\n"
+        "2026-12-13 INFO Ask 結果出現原話沒有的日期 下週三、今天，重寫一次\r\n"
+        "2026-12-13 INFO 模式=cleanup 音訊=4.4s\r\n" + keep).encode())
+    with open(path, "a", encoding="utf-8") as guard:  # 守護程式同時開著同一個檔案
+        vi.clean_log(path)
+        once = path.read_bytes()
+        vi.clean_log(path)
+        assert path.read_bytes() == once
+        guard.write("守護寫的\n")
+    text = path.read_bytes().decode()
+    assert "王小虛" not in text and "Padlet" not in text and "下週三" not in text
+    assert text.count("（內容已清除）") == 2
+    assert "模式=cleanup 音訊=4.4s\r\n" + keep in text and text.rstrip().endswith("守護寫的")
+
+
+def test_clean_log_keeps_recent_part(tmp_path):
+    path = tmp_path / "x.log"
+    path.write_text("".join(f"第{i}行的記錄\n" for i in range(80000)), encoding="utf-8")
+    vi.clean_log(path)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert path.stat().st_size <= vi.LOG_KEEP
+    assert lines[-1] == "第79999行的記錄" and lines[0].startswith("第")
+    vi.clean_log(tmp_path / "none.log")  # 沒有檔案也不會出錯

@@ -40,6 +40,7 @@ def mode_label(mode):
 
 def connect():
     db = sqlite3.connect(DB_PATH, timeout=5)
+    db.execute("PRAGMA secure_delete = ON")  # 刪掉的文字用 0 蓋掉，不會還留在檔案裡
     db.execute(
         """CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY,
@@ -86,9 +87,34 @@ def add(mode, app, raw, selected, result, audio_s, asr_s, llm_s, keep_days=30):
             " count = count + 1, words = words + excluded.words, audio_seconds = audio_seconds + excluded.audio_seconds",
             (len(result), audio_s),
         )
-        if keep_days:
-            db.execute("DELETE FROM history WHERE created_at < ?", (time.time() - keep_days * 86400,))
+        delete_expired(db, keep_days)
     db.close()
+
+
+def delete_expired(db, keep_days):
+    if keep_days:  # 0＝不限天數
+        db.execute("DELETE FROM history WHERE created_at < ?", (time.time() - keep_days * 86400,))
+
+
+CLEANED = 1  # 資料庫的 user_version：1＝已經把舊版刪除後殘留的文字整理掉
+
+
+def tidy(keep_days):
+    """清掉過期的紀錄；關掉「歷史紀錄」之後，以前存的也要照天數清。還沒有歷史紀錄檔就不建立。
+
+    1.2.4 以前刪掉的文字還留在檔案的空白處，第一次執行時整理一次（VACUUM）。
+    """
+    if not DB_PATH.exists():
+        return
+    db = connect()
+    try:
+        with db:
+            delete_expired(db, keep_days)
+        if db.execute("PRAGMA user_version").fetchone()[0] < CLEANED:
+            db.execute("VACUUM")
+            db.execute(f"PRAGMA user_version = {CLEANED}")
+    finally:
+        db.close()
 
 
 COLUMNS = ("created_at", "mode", "app", "raw_text", "selected_text", "result_text",

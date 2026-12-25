@@ -3,7 +3,6 @@
 直接執行這個檔案會開啟歷史紀錄視窗（由系統匣選單以獨立程序開啟）。
 """
 
-import json
 import os
 import sqlite3
 import sys
@@ -11,6 +10,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 
+import configfile
 import paths
 
 paths.ensure_data()
@@ -305,36 +305,41 @@ def open_stats(parent):
 
 
 def load_dictionary():
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        return json.load(f).get("dictionary", [])
-
-
-def save_dictionary(words):
-    """只改 config.json 的 dictionary，其他設定原樣保留；Saydown下次處理時會自動讀到。"""
-    save_key("dictionary", words)
+    return configfile.read(CONFIG_PATH).get("dictionary", [])
 
 
 def load_replacements():
     """改錯對照：[{"from": 聽錯的寫法, "to": 正確寫法}]；舊設定檔沒有這欄就是空的。"""
     import learn
 
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        return learn.replacements(json.load(f))
+    return learn.replacements(configfile.read(CONFIG_PATH))
 
 
-def save_replacements(pairs):
-    save_key("replacements", pairs)
+def change_list(key, edit):
+    """只改 config.json 的一個清單，其他設定原樣保留；Saydown 下次處理時會自動讀到。
+
+    edit(目前的清單) 回傳新清單，回傳 None＝不用改。一定要從這裡拿到的清單改，
+    不能把視窗裡的舊清單整份寫回去，不然會蓋掉別的程式剛加的詞。
+    """
+    import learn
+
+    def apply(cfg):
+        now = learn.replacements(cfg) if key == "replacements" else list(cfg.get("dictionary", []))
+        new = edit(now)
+        if new is None:
+            return False
+        cfg[key] = new
+
+    return configfile.change(apply, CONFIG_PATH)
 
 
 def add_replacement(wrong, right):
     wrong, right = wrong.strip(), right.strip()
     if not wrong or not right:
         return False
-    pairs = load_replacements()
-    if any(r["from"].lower() == wrong.lower() for r in pairs):  # 套用時不分大小寫，只差大小寫的算同一條
-        return False
-    save_replacements(pairs + [{"from": wrong, "to": right}])
-    return True
+    # 套用時不分大小寫，只差大小寫的算同一條
+    return change_list("replacements", lambda pairs: None if any(r["from"].lower() == wrong.lower() for r in pairs)
+                       else pairs + [{"from": wrong, "to": right}])
 
 
 def set_replacement(wrong, right, old=None):
@@ -348,44 +353,84 @@ def set_replacement(wrong, right, old=None):
         return "只有一個字，會改壞別的句子"
     item = {"from": wrong, "to": right}
     same = {wrong.lower(), (old or wrong).lower()}
-    out, placed = [], False
-    for r in load_replacements():
-        if r["from"].lower() not in same:
-            out.append(r)
-        elif not placed:  # 原地取代；和另一條重複時合併成一條
-            out.append(item)
-            placed = True
-    save_replacements(out if placed else out + [item])
+
+    def edit(pairs):
+        out, placed = [], False
+        for r in pairs:
+            if r["from"].lower() not in same:
+                out.append(r)
+            elif not placed:  # 原地取代；和另一條重複時合併成一條
+                out.append(item)
+                placed = True
+        return out if placed else out + [item]
+
+    change_list("replacements", edit)
     return None
 
 
-def save_key(key, value):
-    """只改 config.json 的一個欄位，其他設定原樣保留。"""
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        cfg = json.load(f)
-    cfg[key] = value
-    tmp = CONFIG_PATH.with_name(f"config.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    for attempt in range(10):  # Saydown正在讀設定檔時 Windows 會拒絕取代，稍後重試
-        try:
-            os.replace(tmp, CONFIG_PATH)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(0.05)
+def add_words(new):
+    """一次加好幾個詞，已經有的略過。"""
+    def edit(words):
+        fresh = [w for w in dict.fromkeys(w.strip() for w in new) if w and w not in words]
+        return words + fresh if fresh else None
+
+    return change_list("dictionary", edit)
 
 
 def add_word(word):
-    word = word.strip()
-    if not word:
-        return False
-    words = load_dictionary()
-    if word in words:
-        return False
-    save_dictionary(words + [word])
-    return True
+    return add_words([word])
+
+
+def rename_word(old, new):
+    def edit(words):
+        if new != old and new in words:  # 改成已經有的詞：等於合併，把舊的拿掉
+            return [w for w in words if w != old]
+        return [new if w == old else w for w in words]  # 原地取代，保留順序
+
+    return change_list("dictionary", edit)
+
+
+def remove_item(key, item):
+    """刪掉一個詞或一條改錯對照，回傳它原本的位置；本來就不在回傳 None。"""
+    at = []
+
+    def edit(items):
+        if item not in items:
+            return None
+        at.append(items.index(item))
+        return [x for x in items if x != item]
+
+    change_list(key, edit)
+    return at[0] if at else None
+
+
+def restore_item(key, item, index):
+    """「復原」刪掉的詞或對照，放回原本的位置；這段時間又加回來的就不重複放。"""
+    def edit(items):
+        if key == "replacements":
+            there = any(r["from"].lower() == item["from"].lower() for r in items)
+        else:
+            there = item in items
+        return None if there else items[:index] + [item] + items[index:]
+
+    return change_list(key, edit)
+
+
+def word_counts(words):
+    """每個詞在歷史紀錄的結果裡出現在幾筆，用來決定辨識時優先提示哪些詞。"""
+    if not DB_PATH.exists():
+        return {}
+    db = connect()
+    try:
+        texts = [r[0] or "" for r in db.execute("SELECT result_text FROM history")]
+    finally:
+        db.close()
+    return {w: sum(w in t for t in texts) for w in words}
+
+
+def busy(error):
+    """資料庫只是忙線（別的視窗正在寫），不是壞掉。"""
+    return isinstance(error, sqlite3.OperationalError) and any(k in str(error) for k in ("locked", "busy"))
 
 
 # ---------- 視窗 ----------
@@ -464,17 +509,13 @@ def open_import(parent, on_added):
 
     def add():
         words = [tree.set(iid, "term") for iid, on in picked.items() if on]
-        current = load_dictionary()
-        new = [w for w in words if w not in current]
-        if new:
-            save_dictionary(current + new)
+        add_words(reversed(words))  # 清單是出現最多次的在前；詞庫越後面越優先，所以倒過來加
         on_added()
         win.destroy()
 
     def work():
         try:
-            with open(CONFIG_PATH, encoding="utf-8") as f:
-                cfg = json.load(f)
+            cfg = configfile.read(CONFIG_PATH)
             text = importer.extract_text(path)
             if not text.strip():
                 events.put(("error", "讀不到文字（掃描成圖片的 PDF 無法匯入）"))
@@ -530,7 +571,22 @@ def open_import(parent, on_added):
     poll()
 
 
-def open_dictionary(parent):
+def config_problem(parent):
+    """設定檔壞掉時說明怎麼救，回傳 True；不然視窗會直接打不開，看不出原因。"""
+    from tkinter import messagebox
+
+    try:
+        configfile.read(CONFIG_PATH)
+        return False
+    except (OSError, ValueError):
+        messagebox.showerror("Saydown", "設定檔讀不懂，可能是手動修改時少了符號。\n\n"
+                             "把它改好，或是結束 Saydown 再重新啟動，會自動用上一份好的設定還原。\n\n"
+                             f"設定檔：{CONFIG_PATH}", parent=parent)
+        return True
+
+
+def open_dictionary(parent, alone=False):
+    """alone＝從系統匣直接開，沒有歷史紀錄視窗。"""
     import tkinter as tk
 
     import glass
@@ -539,14 +595,19 @@ def open_dictionary(parent):
     if old is not None and old[0].winfo_exists():  # 已經開著就叫到前面，不要開第二個
         old[0].lift()
         return old[1]
+    if config_problem(None if alone else parent):
+        return None
     win = tk.Toplevel(parent)
     win.title("Saydown・詞庫")
     sc = glass.scale(win)
     win.update_idletasks()
-    x = parent.winfo_rootx() + parent.winfo_width() - int(400 * sc)
-    y = parent.winfo_rooty() + int(60 * sc)
-    glass.fit(win, 380 * sc, 500 * sc, x, y, near=parent)
-    win.transient(parent)
+    if alone:
+        glass.fit(win, 380 * sc, 500 * sc)
+    else:
+        x = parent.winfo_rootx() + parent.winfo_width() - int(400 * sc)
+        y = parent.winfo_rooty() + int(60 * sc)
+        glass.fit(win, 380 * sc, 500 * sc, x, y, near=parent)
+        win.transient(parent)
     glass.apply(win)
     BG, PANEL = glass.KEY, glass.CARD
     font = (glass.FONT_NAME, 11)
@@ -675,16 +736,11 @@ def open_dictionary(parent):
             return
         if not new:
             return
-        words = load_dictionary()
-        if new != old and new in words:  # 改成已經有的詞：等於合併，把舊的拿掉
-            words = [w for w in words if w != old]
-        else:
-            words = [new if w == old else w for w in words]  # 原地取代，保留順序
-        save_dictionary(words)
+        rename_word(old, new)
         set_editing(None)
         refresh()
-        if new in words:
-            i = words.index(new)
+        if new in shown["words"]:
+            i = shown["words"].index(new)
             box.selection_set(i)
             box.see(i)
 
@@ -698,23 +754,42 @@ def open_dictionary(parent):
         else:
             set_editing(box.get(picked[0]))
 
+    removed = []  # 這次開視窗後刪掉的 (清單, 內容, 原本位置)，「復原」從最後刪的開始
+
     def remove():
         picked = box.curselection()
         if not picked:
             return
         pair = picked_pair()
-        if pair is not None:
-            save_replacements([r for r in load_replacements() if r["from"] != pair["from"]])
-            if editing["pair"] == pair["from"]:
-                set_editing_pair(None)
-            refresh()
-            return
-        words = load_dictionary()
-        target = box.get(picked[0])
-        save_dictionary([w for w in words if w != target])
-        if editing["word"] == target:
+        key, item = ("replacements", pair) if pair is not None else ("dictionary", box.get(picked[0]))
+        index = remove_item(key, item)
+        if index is not None:
+            removed.append((key, item, index))
+            undo_button.pack(side="right", padx=(0, 8))
+        if pair is not None and editing["pair"] == pair["from"]:
+            set_editing_pair(None)
+        if pair is None and editing["word"] == item:
             set_editing(None)
         refresh()
+        if box.size():  # 選到原本的下一個，可以接著刪
+            box.selection_set(min(picked[0], box.size() - 1))
+
+    def undo():
+        if not removed:
+            return
+        key, item, index = removed[-1]
+        restore_item(key, item, index)
+        removed.pop()
+        if not removed:
+            undo_button.pack_forget()
+        refresh()
+        words, pairs = shown["words"], shown["pairs"]
+        rows = words if key == "dictionary" else pairs
+        if item in rows:
+            i = rows.index(item) + (0 if key == "dictionary" else len(words))
+            box.selection_clear(0, "end")
+            box.selection_set(i)
+            box.see(i)
 
     def escape(_):
         if editing["word"] is not None or editing["pair"] is not None:
@@ -727,6 +802,7 @@ def open_dictionary(parent):
     save_button.pack(side="left", padx=(8, 0))
     glass.Button(bottom, "刪除", remove, kind="danger").pack(side="right")
     glass.Button(bottom, "修改", edit).pack(side="right", padx=(0, 8))
+    undo_button = glass.Button(bottom, "復原", undo)  # 刪除後才出現
     entry.bind("<Return>", add)
     heard_entry.bind("<Return>", lambda e: correct_entry.focus_set())
     correct_entry.bind("<Return>", add_pair)
@@ -740,14 +816,43 @@ def open_dictionary(parent):
     return refresh
 
 
-def run_window():
+def run_dictionary():
+    """從系統匣直接開詞庫。"""
     import tkinter as tk
-    from tkinter import ttk
 
     import glass
 
     glass.dpi_aware()
-    db = connect()
+    root = tk.Tk()
+    root.withdraw()
+    glass.style(root)
+    if open_dictionary(root, alone=True) is None:
+        root.destroy()
+        return
+    win = root._dict_win[0]
+    win.bind("<Destroy>", lambda e: root.after_idle(root.destroy) if e.widget is win else None)
+    win.lift()
+    win.focus_force()
+    root.mainloop()
+
+
+def run_window():
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    import glass
+
+    glass.dpi_aware()
+    try:
+        db = connect()
+    except sqlite3.Error as e:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("Saydown", "歷史紀錄正在忙線，請稍後再開一次。" if busy(e) else
+                             "歷史紀錄的檔案打不開，可能壞掉了。說話和貼上不受影響，但新的紀錄存不進去。\n\n"
+                             f"檔案：{DB_PATH}\n把它改名或移走，Saydown 會重新建立一份空的。", parent=root)
+        root.destroy()
+        return
     root = tk.Tk()
     root.title("Saydown・歷史紀錄")
     sc = glass.scale(root)
@@ -1012,8 +1117,7 @@ def run_window():
             import learn
 
             try:
-                with open(CONFIG_PATH, encoding="utf-8") as f:
-                    cfg = json.load(f)
+                cfg = configfile.read(CONFIG_PATH)
                 if not cfg.get("auto_learn", True) or not learn.looks_like_correction(old, new):
                     return
                 fresh, pairs, _ = learn.study(old, new, cfg)
@@ -1088,4 +1192,4 @@ if __name__ == "__main__":
         import os
 
         sys.stdout = sys.stderr = open(os.devnull, "w")
-    run_window()
+    run_dictionary() if "--dictionary" in sys.argv else run_window()

@@ -71,6 +71,7 @@ from opencc import OpenCC  # noqa: E402
 from faster_whisper.vad import VadOptions, get_speech_timestamps  # noqa: E402
 import chunker  # noqa: E402
 import clip  # noqa: E402
+import configfile  # noqa: E402
 import history  # noqa: E402
 import icon  # noqa: E402
 import learn  # noqa: E402
@@ -323,6 +324,12 @@ EDIT_RULES = """你是文字編輯工具。使用者會給你兩段內容：
 5. 中文使用台灣繁體中文與台灣慣用語，標點用全形；英文詞彙保持英文原文。
 6. 只輸出修改後的文字，不要加任何說明、前言、引號或標籤。"""
 
+# 有反白時先問這句話是不是修改指示；不是就當一般聽寫，不然說的話會不見（12/25 審查第 8 項）
+JUDGE_RULES = """使用者在畫面上選取了一段文字，然後說了一句話。判斷這句話是不是在要求「修改、翻譯或重新整理那段選取的文字」。
+- 要求改寫、縮短、換語氣、改時間地點、翻譯、刪掉某句、分段、條列、修錯字：回答 是
+- 提問、聊天、回覆別人、敘述事情、要求查資料，或說的是一段新的內容：回答 否
+只回答「是」或「否」。"""
+
 EDIT_EXTRA = {
     "formal": "\n7. 修改結果使用正式、有禮貌的書面語氣，適合學校公務信件或公文往來。",
     "english": "\n7. 修改完成後，把結果翻譯成自然、通順的英文，只輸出英文。",
@@ -533,11 +540,7 @@ def load_config():
     # 舊版或手動改過的設定檔可能少了欄位，用預設值補齊
     with open(paths.DEFAULT_CONFIG, encoding="utf-8") as f:
         cfg = json.load(f)
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        user = json.load(f)
-    if not isinstance(user, dict):
-        raise ValueError("設定檔的內容不是設定（最外層要是 { }）")
-    cfg.update(user)
+    cfg.update(configfile.read(CONFIG_PATH))
     return cfg
 
 
@@ -630,20 +633,10 @@ def apply_voice_breaks(text):
 
 def update_config(key, value):
     """只改磁碟上設定檔的一個欄位，其他欄位（含手動改過的快捷鍵、詞庫視窗的修改）原樣保留。"""
-    cfg = load_config()
-    cfg[key] = value
-    tmp = CONFIG_PATH.with_name(f"config.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    # 先寫暫存檔再換，寫到一半當掉也不會弄壞設定；檔案正被讀取時 Windows 會拒絕，稍後重試
-    for attempt in range(10):
-        try:
-            os.replace(tmp, CONFIG_PATH)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(0.05)
+    try:
+        configfile.change(lambda cfg: cfg.update({key: value}), CONFIG_PATH)
+    except ValueError as e:  # 設定檔正好改壞：不蓋掉它，當成存不進去
+        raise OSError(f"設定檔讀不懂：{e}") from e
 
 
 # 某些鍵盤配置把右 Alt 回報成 AltGr
@@ -924,6 +917,10 @@ class VoiceInput:
         self.polish_box = None  # 修稿中：放進 "skip" 就不等了
         self.wait_since = 0.0  # 這段話從什麼時候開始處理
         self.preloading = False  # 正在把修稿模型載進顯示卡
+        self.word_use = {}  # 詞庫的詞在歷史紀錄裡各用過幾次
+        self.word_use_key = None
+        self.history_warned = False  # 歷史紀錄壞掉只通知一次
+        self.config_repaired = None  # 啟動時設定檔壞掉、已經還原："backup" 或 "default"
         self.last = None  # 最近一段錄音，只留在記憶體，供「重新辨識上一段」用
         self.mouse_hook = None
         self.reload_lock = threading.Lock()
@@ -940,6 +937,7 @@ class VoiceInput:
                 pystray.MenuItem(lambda _: self.hotkey_summary(), None, enabled=False),
                 pystray.MenuItem("翻譯", pystray.Menu(self.translate_items)),
                 pystray.MenuItem("歷史紀錄", self.open_history, default=True),
+                pystray.MenuItem("詞庫", self.open_dictionary),
                 pystray.MenuItem("重新辨識上一段", self.retry_last, enabled=lambda _: self.last is not None),
                 pystray.MenuItem("設定", self.open_settings),
                 pystray.MenuItem("麥克風", pystray.Menu(self.mic_items)),
@@ -1042,6 +1040,9 @@ class VoiceInput:
         threading.Thread(target=self.controller, daemon=True).start()
         self.set_state("idle", "待命中　" + self.hotkey_summary())
         log.info("就緒，快捷鍵：%s", self.hotkey_summary())
+        if self.config_repaired:
+            how = "已用上一份好的設定還原" if self.config_repaired == "backup" else "沒有備份可用，已改回預設值，詞庫是空的"
+            self.notify("設定檔壞掉了", f"{how}。壞掉的檔案留在 config.broken.json。")
         if downloaded:
             self.notify("Saydown 可以用了", "按住說話鍵說話，放開後文字會貼到游標位置。\n" + self.hotkey_summary())
 
@@ -1145,6 +1146,19 @@ class VoiceInput:
                 self.reload_config()
             except Exception:  # 這條執行緒死了就再也不會熱重載，一律接住
                 log.exception("重新讀取設定失敗")
+            self.count_word_use()
+
+    def count_word_use(self):
+        """詞庫改了、或換了一天，就重算每個詞用過幾次。在背景算，不拖慢辨識。"""
+        words = tuple(self.cfg.get("dictionary", []))
+        key = (time.strftime("%Y%m%d"), words)
+        if key == self.word_use_key:
+            return
+        self.word_use_key = key  # 算失敗也不要每秒重試
+        try:
+            self.word_use = history.word_counts(words)
+        except Exception:
+            log.exception("計算詞庫使用次數失敗，照加入的先後排")
 
     def warm_up_llm(self):
         """確認修稿用的 Ollama 與模型都在；缺什麼就跳通知告訴使用者，再讓模型先載進顯示卡。"""
@@ -1319,6 +1333,9 @@ class VoiceInput:
 
     def open_history(self, *_):
         self.open_window("history")
+
+    def open_dictionary(self, *_):
+        self.open_window("dictionary")
 
     def open_settings(self, *_):
         self.open_window("settings")
@@ -1653,8 +1670,12 @@ class VoiceInput:
         return self.transcribe(audio), 0
 
     def whisper_prompt(self):
-        """開頭說明＋詞庫，詞從最新的往回放，放到 token 上限為止（詞庫一多就只放得下一部分）。"""
-        words = tuple(self.cfg.get("dictionary", []))
+        """開頭說明＋詞庫，放到 token 上限為止（詞庫一多就只放得下一部分）。
+
+        常用的優先，一樣常用時新加的優先：越重要的排在越後面，從後面往回放。
+        """
+        use = getattr(self, "word_use", {})
+        words = tuple(sorted(self.cfg.get("dictionary", []), key=lambda w: use.get(w, 0)))
         if getattr(self, "_prompt_cache", (None,))[0] == words:
             return self._prompt_cache[1]
         prompt = "以下是台灣老師用繁體中文說的話，可能夾雜英文。"
@@ -1668,7 +1689,7 @@ class VoiceInput:
         if picked:
             prompt += "可能出現的詞：" + "、".join(picked) + "。"
         if len(picked) < len(words):
-            log.info("詞庫 %d 個詞，Whisper 提示只放得下最新的 %d 個", len(words), len(picked))
+            log.info("詞庫 %d 個詞，Whisper 提示只放得下最常用的 %d 個", len(words), len(picked))
         self._prompt_cache = (words, prompt)
         return prompt
 
@@ -1772,6 +1793,27 @@ class VoiceInput:
                 return out
             log.info("翻譯結果混入中文，重翻一次（%s）", code)
         return out
+
+    def wants_edit(self, selected, said):
+        """說的話是不是要修改反白的文字。模型答得不清楚就當作是（照舊改寫）。"""
+        answer = self.chat({
+            "model": self.cfg["ollama_model"],
+            "messages": [
+                {"role": "system", "content": JUDGE_RULES},
+                {"role": "user", "content": f"選取的文字：{selected[:500]}\n說的話：{said}"},
+            ],
+            "think": False,
+            "keep_alive": "60m",
+            "options": {"temperature": 0, "num_predict": 4},
+        })
+        return not answer.startswith("否")
+
+    def edit_or_dictate(self, mode, selected, raw):
+        """有反白時：修改指示就改寫，其他的話當一般聽寫。回傳 (是不是改寫, 結果)。"""
+        if self.wants_edit(selected, raw):
+            return True, self.ask_llm_edit(mode, selected, raw)
+        log.info("說的不是修改指示，當一般聽寫")
+        return False, self.ask_llm(mode, raw)
 
     def ask_llm_edit(self, mode, selected, instruction):
         system = EDIT_RULES + EDIT_EXTRA.get(mode, "")
@@ -1928,14 +1970,21 @@ class VoiceInput:
         else:
             try:
                 limit = polish_limit(mode, len(selected) + len(raw), self.device == "cpu", self.llm_loading())
-                if selected:
+                dictated = not selected and mode != "ask"
+                if selected and mode == "ask":
                     result = self.run_polish(lambda: self.ask_llm_edit(mode, selected, raw), limit)
                     source_len = len(selected)
+                elif selected:
+                    edited, result = self.run_polish(lambda: self.edit_or_dictate(mode, selected, raw), limit)
+                    source_len = len(selected)
+                    if not edited:  # 貼上時會取代反白的文字，和平常打字一樣
+                        selected, dictated = "", True
                 elif mode == "ask":
                     result = self.run_polish(lambda: self.ask_llm_ask(raw), limit)
                     source_len = len(raw)
                 else:
                     result = self.run_polish(lambda: self.ask_llm(mode, raw), limit)
+                if dictated:
                     source_len = len(raw)
                     # 修稿模式下輸出突然變很長，多半是模型開始「回答」原文，改用原文
                     if mode != "english" and len(result) > len(raw) * 2 + 40:
@@ -2010,8 +2059,8 @@ class VoiceInput:
                     saved_mode, app, heard, selected, result, len(audio) / SAMPLE_RATE,
                     t1 - t0, t2 - t1, number(self.cfg, "history_keep_days", 30),
                 )
-            except Exception:
-                log.exception("寫入歷史紀錄失敗")
+            except Exception as e:
+                self.history_failed(e)
         else:
             self.tidy_history()
         return True
@@ -2019,8 +2068,15 @@ class VoiceInput:
     def tidy_history(self):
         try:
             history.tidy(number(self.cfg, "history_keep_days", 30))
-        except Exception:  # 例如歷史紀錄視窗正在讀：下次再清
-            log.exception("清除過期的歷史紀錄失敗")
+        except Exception as e:  # 例如歷史紀錄視窗正在讀：下次再清
+            self.history_failed(e)
+
+    def history_failed(self, error):
+        log.error("歷史紀錄存取失敗", exc_info=error)
+        if self.history_warned or history.busy(error):
+            return
+        self.history_warned = True
+        self.notify("歷史紀錄存不進去", "檔案可能壞掉了，說話和貼上不受影響。從系統匣圖示開啟「歷史紀錄」可以看到檔案位置。")
 
     def focus_is_editable(self, app):
         """游標在不在輸入框；終端機讀不出來但一定能貼，判斷失敗也當作在輸入框（照舊還原剪貼簿）。"""
@@ -2238,10 +2294,19 @@ def main():
     clean_log(LOG_PATH)
     log.info("啟動 %s %s", APP_NAME, __version__)
     try:
+        repaired = None
+        try:
+            repaired = configfile.repair(CONFIG_PATH)
+        except OSError:  # 例如檔案被占用：照常啟動，下次再檢查
+            log.exception("檢查設定檔失敗")
+        if repaired:
+            log.warning("設定檔壞掉，還原自：%s", repaired)
         config = load_config()
         if polish_on(config):
             ensure_ollama()
-        VoiceInput(config).run()
+        app = VoiceInput(config)
+        app.config_repaired = repaired
+        app.run()
     finally:
         log.info("主程式結束")
     os._exit(0)  # 從系統匣結束：結束碼 0 讓守護程式知道是使用者要關，不再重開

@@ -1,12 +1,11 @@
 """Saydown的設定視窗：改了立即寫回 config.json，Saydown一秒內自動套用（含快捷鍵）。"""
 
-import json
 import os
 import sys
-import time
 
 import requests
 
+import configfile
 import history
 import paths
 
@@ -77,32 +76,28 @@ def app_from_input(text, choices):
 
 
 def load():
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        return json.load(f)
+    return configfile.read(CONFIG_PATH)
 
 
 def update(**fields):
     """讀最新的設定檔、只改指定欄位再寫回，不會蓋掉Saydown或詞庫視窗剛存的其他欄位。"""
-    cfg = load()
-    cfg.update(fields)
-    tmp = CONFIG_PATH.with_name(f"config.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    for attempt in range(10):
-        try:
-            os.replace(tmp, CONFIG_PATH)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(0.05)
+    configfile.change(lambda cfg: cfg.update(fields), CONFIG_PATH)
+
+
+def is_cloud(model):
+    """Ollama 的雲端模型：說的話會送到網路上，不列在清單裡。model＝/api/tags 的一筆。"""
+    return bool(model.get("remote_host") or model.get("remote_model") or cloud_name(model["name"]))
+
+
+def cloud_name(name):
+    return name.endswith(("-cloud", ":cloud"))
 
 
 def ollama_models(cfg):
     base = cfg.get("ollama_url", "http://127.0.0.1:11434/api/chat").rsplit("/api/", 1)[0]
     try:
         tags = requests.get(base + "/api/tags", timeout=2).json()
-        return sorted(m["name"] for m in tags.get("models", []) if "embed" not in m["name"])
+        return sorted(m["name"] for m in tags.get("models", []) if "embed" not in m["name"] and not is_cloud(m))
     except (requests.RequestException, ValueError):
         return []
 
@@ -140,8 +135,13 @@ def run_window():
     import glass
 
     glass.dpi_aware()
-    cfg = load()
     root = tk.Tk()
+    root.withdraw()
+    if history.config_problem(root):
+        root.destroy()
+        return
+    root.deiconify()
+    cfg = load()
     root.title("Saydown・設定")
     sc = glass.scale(root)
     w, tall = glass.fit(root, 560 * sc, 900 * sc)  # 筆電螢幕矮、縮放大時縮小，不要超出畫面
@@ -235,7 +235,7 @@ def run_window():
     line = row(engine, "修稿模型")
     field, model_box = glass.combo(line, model_var, models, width=26)
     field.pack(side="left")
-    model_box.bind("<<ComboboxSelected>>", lambda e: saved(ollama_model=model_var.get()))
+    model_box.bind("<<ComboboxSelected>>", lambda e: (saved(ollama_model=model_var.get()), refresh_polish()))
 
     def refresh_polish():
         on = polish.get()
@@ -244,6 +244,8 @@ def run_window():
             polish_hint.config(text="直接貼上辨識結果，不需要 Ollama")
         elif not models:
             polish_hint.config(text="找不到 Ollama 或修稿模型")
+        elif cloud_name(model_var.get()):
+            polish_hint.config(text="雲端模型：說的話會送到網路上")
         else:
             polish_hint.config(text="")
 

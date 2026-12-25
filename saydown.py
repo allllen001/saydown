@@ -69,6 +69,9 @@ def main():
     elif role == "--history":
         import history
         history.run_window()
+    elif role == "--dictionary":
+        import history
+        history.run_dictionary()
     elif role == "--settings":
         import settings
         settings.run_window()

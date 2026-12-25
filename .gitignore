@@ -1,6 +1,8 @@
 # 個人資料與執行時產生的檔案（不公開）
 config.json
 config.*.tmp
+config.bak.json
+config.broken.json
 history.db
 *.log
 heartbeat

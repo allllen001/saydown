@@ -250,6 +250,7 @@ def run_process(monkeypatch, heard, polished, selected=""):
     )
     me.ask_llm = lambda mode, raw: got.__setitem__("to_llm", raw) or polished
     me.ask_llm_edit = lambda mode, sel, raw: got.__setitem__("to_llm", raw) or polished
+    me.edit_or_dictate = lambda mode, sel, raw: (True, me.ask_llm_edit(mode, sel, raw))
     monkeypatch.setattr(vi.history, "add", lambda mode, app, raw, *a: got.__setitem__("saved", raw))
     vi.VoiceInput.process(me, "cleanup", vi.np.zeros(16000, vi.np.float32), selected=selected)
     return got

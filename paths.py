@@ -33,8 +33,8 @@ def command(role):
     """啟動 Saydown 某個部分（main／guard／history／settings）的命令列。"""
     if FROZEN:
         return [sys.executable, f"--{role}"]
-    script = {"main": "voice_input.py", "guard": "saydown_guard.py"}.get(role, f"{role}.py")
+    script = {"main": "voice_input.py", "guard": "saydown_guard.py", "dictionary": "history.py"}.get(role, f"{role}.py")
     pythonw = SRC / ".venv" / "Scripts" / "pythonw.exe"
     if not pythonw.exists():
         pythonw = Path(sys.executable).with_name("pythonw.exe")
-    return [str(pythonw), str(SRC / script)]
+    return [str(pythonw), str(SRC / script)] + (["--dictionary"] if role == "dictionary" else [])

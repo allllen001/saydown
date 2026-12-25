@@ -7,6 +7,7 @@ import time
 
 import requests
 
+import history
 import paths
 
 paths.ensure_data()
@@ -112,9 +113,29 @@ def split_hotkeys(hotkeys):
     return main, formal
 
 
+def parse_days(text, old):
+    """保留天數欄位的內容 → 天數（0＝不限，最多 3650）；負數或不是數字就用原本的。"""
+    try:
+        value = int(text)
+    except ValueError:
+        return old
+    return min(3650, value) if value >= 0 else old
+
+
+def days_question(value, old, count):
+    """改保留天數會刪掉紀錄時要問的話，不必問就回傳空字串。count＝會刪掉幾筆，None＝算不出來。"""
+    longer = value == 0 or (isinstance(old, (int, float)) and 0 < old <= value)
+    if longer or count == 0:
+        return ""
+    lost = f" {count} 筆" if count else "一些"
+    before = f"維持原本的 {old} 天" if old else "維持不限天數"
+    return (f"保留天數改成 {value} 天，會永久刪除 {value} 天以前的{lost}歷史紀錄，刪掉就找不回來。\n\n"
+            f"確定要改嗎？按「否」會{before}。")
+
+
 def run_window():
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import messagebox, ttk
 
     import glass
 
@@ -259,20 +280,35 @@ def run_window():
     glass.Toggle(line, keep, lambda: saved(history=keep.get())).pack(side="left")
     tk.Label(line, text="保留", bg=PANEL, fg=MUTED, font=FONT).pack(side="left", padx=(18, 6))
 
+    asking = []  # 確認視窗開著時欄位會失去焦點，不要再問一次
+
     def save_days(*_):
-        try:
-            value = max(1, min(3650, int(days.get())))
-        except ValueError:
-            value = load().get("history_keep_days", 30)  # 打的不是數字：改回原本的天數
+        old = load().get("history_keep_days", 30)
+        if asking or days.get().strip() == str(old):  # 沒改就不寫入
+            return
+        value = parse_days(days.get(), old)
+        if value != old:
+            try:
+                count = history.count_expired(value)
+            except Exception:
+                count = None  # 算不出來也要問，不能直接刪
+            question = days_question(value, old, count)
+            if question:
+                asking.append(1)
+                try:
+                    if not messagebox.askyesno("Saydown", question, default="no", icon="warning", parent=root):
+                        value = old
+                finally:
+                    asking.clear()
         days.set(str(value))  # 超出範圍時顯示實際存下的天數
-        if value != load().get("history_keep_days", 30):
+        if value != old:
             saved(history_keep_days=value)
 
     field, spin = glass.entry(line, days, width=5)
     field.pack(side="left")
     spin.bind("<FocusOut>", save_days)
     spin.bind("<Return>", save_days)
-    tk.Label(line, text="天", bg=PANEL, fg=MUTED, font=FONT).pack(side="left", padx=6)
+    tk.Label(line, text="天（0＝不限）", bg=PANEL, fg=MUTED, font=FONT).pack(side="left", padx=6)
 
     # ---- 依程式切換語氣 ----
     tones = card("依程式切換語氣")  # 不伸展：整頁可以捲動，高度跟著內容

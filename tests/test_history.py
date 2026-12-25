@@ -105,3 +105,33 @@ def test_tidy_without_history_file(tmp_path, monkeypatch):
     monkeypatch.setattr(history, "DB_PATH", tmp_path / "none.db")
     history.tidy(30)
     assert not history.DB_PATH.exists()
+
+
+# ---------- 避免誤刪（12/25 審查第 10、15 項） ----------
+
+def test_count_expired(tmp_path, monkeypatch):
+    monkeypatch.setattr(history, "DB_PATH", tmp_path / "none.db")
+    assert history.count_expired(3) == 0 and not history.DB_PATH.exists()
+    db = make_db(tmp_path, monkeypatch)
+    for days in (1, 5, 40):
+        add(db, "x", history.time.time() - days * 86400)
+    assert [history.count_expired(d) for d in (3, 30, 60, 0)] == [2, 1, 0, 0]
+
+
+def test_parse_days():
+    import settings
+
+    assert [settings.parse_days(t, 30) for t in ("7", " 60 ", "0", "99999", "-3", "", "三十")] == [
+        7, 60, 0, 3650, 30, 30, 30]
+
+
+def test_days_question():
+    import settings
+
+    assert "永久刪除 3 天以前的 60 筆" in settings.days_question(3, 30, 60)
+    assert "維持原本的 30 天" in settings.days_question(3, 30, 60)
+    assert "維持不限天數" in settings.days_question(30, 0, 5)
+    assert settings.days_question(3, 30, None)  # 算不出來也要問
+    assert not settings.days_question(3, 30, 0)  # 沒有紀錄會被刪
+    assert not settings.days_question(60, 30, 2)
+    assert not settings.days_question(0, 30, 0)

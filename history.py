@@ -96,6 +96,18 @@ def delete_expired(db, keep_days):
         db.execute("DELETE FROM history WHERE created_at < ?", (time.time() - keep_days * 86400,))
 
 
+def count_expired(keep_days):
+    """保留天數改成 keep_days 的話，會刪掉幾筆。"""
+    if not keep_days or not DB_PATH.exists():
+        return 0
+    db = connect()
+    try:
+        return db.execute("SELECT COUNT(*) FROM history WHERE created_at < ?",
+                          (time.time() - keep_days * 86400,)).fetchone()[0]
+    finally:
+        db.close()
+
+
 CLEANED = 1  # 資料庫的 user_version：1＝已經把舊版刪除後殘留的文字整理掉
 
 
@@ -822,7 +834,15 @@ def run_window():
             return dt.strftime("昨天 %H:%M")
         return dt.strftime("%m/%d %H:%M")
 
-    def load(*_):
+    def select(iid):
+        tree.selection_set(iid)
+        tree.focus(iid)
+
+    def load(*_, keep=False):
+        """重新列出清單。keep＝有新紀錄時自動更新：選取和捲動位置都留在原本那筆，免得接著按刪除刪錯。"""
+        before, picked = tree.get_children(), current()
+        top = before[int(tree.yview()[0] * len(before) + 0.5)] if keep and tree.yview()[0] > 0 else None
+        top_id = rows[top]["id"] if top else None
         tree.delete(*tree.get_children())
         rows.clear()
         q = query.get().strip()
@@ -851,9 +871,16 @@ def run_window():
         spoken = f"{saved / 60:.0f} 分鐘" if saved >= 60 else f"{saved:.0f} 秒"
         stats.config(text=f"共 {total} 筆　{words:,} 字　錄音 {spoken}")
         children = tree.get_children()
-        if children:
-            tree.selection_set(children[0])
-            tree.focus(children[0])
+        if keep:
+            by_id = {r["id"]: iid for iid, r in rows.items()}
+            if top_id in by_id:
+                tree.yview_moveto(tree.index(by_id[top_id]) / len(children))
+            if picked is not None and picked["id"] in by_id:
+                select(by_id[picked["id"]])
+            else:  # 原本那筆已經不在清單裡：不改選別筆
+                show(None)
+        elif children:
+            select(children[0])
         else:
             show(None)
 
@@ -866,6 +893,7 @@ def run_window():
 
     def show(r):
         if r is None:
+            shown["id"] = None
             meta.config(text="")
             for box in (result_box, raw_box):
                 put(box, "")
@@ -904,7 +932,7 @@ def run_window():
         status.config(text="已複製")
         root.after(1500, lambda: status.config(text=""))
 
-    deleted = {"row": None}
+    deleted = []  # 這次開視窗後刪掉的，「復原」從最後刪的開始一筆一筆放回去
 
     def delete():
         r = current()
@@ -912,32 +940,33 @@ def run_window():
             return
         sel = tree.selection()
         index = tree.index(sel[0]) if sel else 0
-        deleted["row"] = delete_row(db, r["id"])
+        row = delete_row(db, r["id"])
+        if row is not None:
+            deleted.append(row)
         load()
         children = tree.get_children()
         if children:  # 選到原本下一筆，連續刪除時不會跳回最上面
             nxt = children[min(index, len(children) - 1)]
-            tree.selection_set(nxt)
-            tree.focus(nxt)
+            select(nxt)
             tree.see(nxt)
-        status.config(text="已刪除一筆")
-        undo_button.pack(side="right")
+        status.config(text="已刪除一筆" + (f"，還可以復原 {len(deleted)} 筆" if len(deleted) > 1 else ""))
+        if deleted:
+            undo_button.pack(side="right")
 
     def undo():
-        row = deleted["row"]
-        if row is None:
+        if not deleted:
             return
-        deleted["row"] = None
-        undo_button.pack_forget()
-        new_id = restore_row(db, row)
+        new_id = restore_row(db, deleted[-1])
+        deleted.pop()  # 放回去成功才拿掉，資料庫忙線時還可以再按一次
+        if not deleted:
+            undo_button.pack_forget()
         load()
         for iid, r in rows.items():
             if r["id"] == new_id:
-                tree.selection_set(iid)
-                tree.focus(iid)
+                select(iid)
                 tree.see(iid)
                 break
-        flash("已復原")
+        flash("已復原" + (f"，還可以復原 {len(deleted)} 筆" if deleted else ""))
 
     glass.Button(buttons, "複製結果", lambda: copy("result_text"), kind="accent").pack(side="left")
     glass.Button(buttons, "複製原始辨識", lambda: copy("raw_text")).pack(side="left", padx=8)
@@ -1027,11 +1056,18 @@ def run_window():
             newest = last_id["value"]
         if newest != last_id["value"] and root.focus_get() is not result_box:  # 正在改結果就先不重整
             if last_id["value"] is not None:
-                load()
+                load(keep=True)
             last_id["value"] = newest
         root.after(1500, poll)
 
-    tree.bind("<<TreeviewSelect>>", lambda e: (save_edit(), show(current())))
+    def on_select(_):
+        save_edit()
+        r = current()
+        # 清單自動更新後還是同一筆：不重畫，不然右邊反白的字會不見
+        if r is None or r["id"] != shown["id"]:
+            show(r)
+
+    tree.bind("<<TreeviewSelect>>", on_select)
     tree.bind("<Double-1>", lambda e: copy("result_text"))
     root.bind("<Control-c>", lambda e: copy("result_text") if root.focus_get() in (tree, None) else None)
     query.trace_add("write", load)

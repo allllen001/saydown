@@ -76,6 +76,7 @@ import history  # noqa: E402
 import icon  # noqa: E402
 import learn  # noqa: E402
 import mousehook  # noqa: E402
+import selfcorrect  # noqa: E402
 from overlay import LONG_WAIT, Overlay  # noqa: E402
 
 SAMPLE_RATE = 16000
@@ -749,6 +750,9 @@ CLIPBOARD_LOCK = threading.Lock()
 WATCHES = []
 WATCH_LOCK = threading.Lock()
 MAX_WATCHES = 5
+CORRECT_SECONDS = 5  # 判斷改口最多花幾秒，不能吃掉修稿的時間
+FOCUS_RETRIES = 4  # 讀不到輸入框時，每 0.4 秒再試一次，最多幾次
+UNSEEN_SECONDS = 600  # 「記住了」最多等多久再顯示（一段錄音最長 9 分鐘）
 
 
 class Selection:
@@ -933,6 +937,9 @@ class VoiceInput:
         self.word_use_key = None
         self.history_warned = False  # 歷史紀錄壞掉只通知一次
         self.config_repaired = None  # 啟動時設定檔壞掉、已經還原：configfile.repair() 的回傳值
+        self.working = False  # 正在處理一段話
+        self.corrected = []  # 這段話照改口改了哪些（舊說法, 新說法）
+        self.unseen = []  # 學到了、還沒在浮動列顯示的（內容, 標題）
         self.last = None  # 最近一段錄音，只留在記憶體，供「重新辨識上一段」用
         self.mouse_hook = None
         self.reload_lock = threading.Lock()
@@ -1631,7 +1638,9 @@ class VoiceInput:
 
     def worker(self):
         while True:
+            self.working = False
             mode, audio, selection, chunk, retry = self.jobs.get()
+            self.working = True
             try:  # 設定檔壞掉不能害這段話沒貼出來
                 self.reload_config()
             except Exception:
@@ -1761,7 +1770,7 @@ class VoiceInput:
             # 兩段式：先用調好的中文修稿整理（去贅詞、改口、錯字），再單純翻譯。
             # 一步到位時 9B 模型常翻成簡體中文、把「順便翻成英文」當指令照做、星期幾也會翻錯。
             return self.translate(self.ask_llm("cleanup", text), translate_target(self.cfg) or "en")
-        text = split_correction(text)
+        text = self.self_correct(split_correction(text))
         system = MODES[mode]["system"]
         terms = llm_terms(self.cfg)
         if terms:
@@ -1783,6 +1792,28 @@ class VoiceInput:
             "options": {"temperature": 0.2},
         }
         return self.chat(payload)
+
+    def self_correct(self, text):
+        """說話中途改口：先把被換掉的舊說法切掉（selfcorrect.py）。問不到就用原句，照常修稿。"""
+        deadline = time.time() + CORRECT_SECONDS
+
+        def ask(messages):
+            left = deadline - time.time()
+            if left <= 0:
+                raise TimeoutError("判斷改口太久")
+            return self.chat({"model": self.cfg["ollama_model"], "messages": messages, "think": False,
+                              "keep_alive": "60m", "options": {"temperature": 0, "num_predict": 100 + 2 * len(messages[-1]["content"])}}, timeout=left)
+
+        self.corrected = []
+        try:
+            text, self.corrected = selfcorrect.resolve(text, ask)
+        except PolishStopped:
+            raise  # 按了 Esc 或整段等太久：不是這一步的問題，不能吞掉
+        except Exception as e:
+            log.warning("判斷改口失敗，照原句修稿：%s", type(e).__name__)
+        if self.corrected:
+            log.info("照改口修正 %d 處", len(self.corrected))
+        return text
 
     def translate(self, text, code):
         """把整理好的中文翻成指定語言。提示用英文寫，比中文提示更能鎖住輸出語言。"""
@@ -1949,7 +1980,7 @@ class VoiceInput:
     def process(self, mode, audio, selected="", app="", chunk=None, retry=False):
         """辨識、修稿、貼上一段錄音。有辨識到文字回傳 True。retry＝重新辨識上一段：只放進剪貼簿，不自動貼上。"""
         t0 = self.wait_since = time.time()
-        unpolished = False
+        unpolished, self.corrected = False, []
         copy_only = None  # 不貼上、只放剪貼簿時要顯示的話
         raw, early = self.transcribe_job(audio, chunk)
         seconds = len(audio) / SAMPLE_RATE
@@ -2011,6 +2042,7 @@ class VoiceInput:
                     if mode != "english" and len(result) > len(raw) * 2 + 40:
                         log.warning("修稿結果異常變長，改貼原始辨識結果")
                         result = raw
+                        self.corrected = []  # 貼的是沒改過的原話
                 if not result:
                     raise ValueError("修稿模型回傳空白")
             except PolishStopped as e:
@@ -2074,6 +2106,9 @@ class VoiceInput:
             threading.Thread(target=self.watch_edits, args=(result, self.session), daemon=True).start()
         if unpolished and not no_input:  # 不然使用者只會覺得「怎麼沒修好」，不知道是修稿模型沒回應
             self.job_overlay().flash(f"未修稿：{unpolished}", 4)
+        elif self.corrected and not no_input and not copy_only and polish:  # 刪了說過的話要讓使用者看得到
+            old, new = (t if len(t) <= 10 else t[:9] + "…" for t in self.corrected[-1])
+            self.job_overlay().flash(f"照改口改了：{old} → {new}", 4)
         if self.cfg.get("history", True):
             try:
                 saved_mode = f"translate:{translate_target(self.cfg) or 'en'}" if mode == "english" else mode
@@ -2135,8 +2170,14 @@ class VoiceInput:
         try:
             time.sleep(0.6)  # 等目標程式把貼上的文字放進輸入框
             el, before = learn.focused()
+            for _ in range(FOCUS_RETRIES):  # Claude 這類程式剛被查詢時可能先回報空白，等一下再讀
+                if (el is not None and before) or foreground_exe() != app:
+                    break
+                time.sleep(0.4)
+                el, before = learn.focused()
             if el is None or not before:
-                log.info("學詞略過（%s）：讀不到輸入框文字", app)
+                why = "已切到別的程式" if foreground_exe() != app else "沒有元件" if el is None else "空白"
+                log.info("學詞略過（%s）：讀不到輸入框文字（%s）", app, why)
                 return
             if len(before) > learn.MAX_TEXT:
                 log.info("學詞略過（%s）：讀不到游標位置，輸入框又超過 %d 字", app, learn.MAX_TEXT)
@@ -2146,6 +2187,8 @@ class VoiceInput:
                 log.info("學詞略過（%s）：讀到的文字裡找不到剛貼上的那段", app)
                 return
             log.info("學詞觀察中（%s）", app)
+            tried = set()  # 判斷過的改後內容，一樣就不再判斷
+            mine = set()  # 這段已經學過的詞和對照
             watch = {"stop": False}
             with WATCH_LOCK:
                 WATCHES.append(watch)
@@ -2178,8 +2221,8 @@ class VoiceInput:
                     if was_here and not here:
                         point = point or "離開輸入框"
                     if point and last != checked:
-                        self.settle_edit(app, point, before, pasted, last, final=False)
-                        checked, settled = last, True
+                        if self.settle_edit(app, point, before, pasted, last, tried, mine, final=False) is not False:
+                            checked, settled = last, True
             finally:
                 with WATCH_LOCK:
                     if watch in WATCHES:
@@ -2187,25 +2230,46 @@ class VoiceInput:
             if settled and last == checked:
                 log.info("學詞結束（%s，%s）：之後沒有再改", app, why)
                 return
-            self.settle_edit(app, why, before, pasted, last, final=True)
+            self.settle_edit(app, why, before, pasted, last, tried, mine, final=True)
         except Exception:
             log.exception("觀察改字失敗")
 
-    def settle_edit(self, app, why, before, pasted, text, final):
-        """判斷貼上的那段被改成 text 算不算改字，算的話學新詞或改錯對照；有改卻沒記到時說明原因。"""
+    def settle_edit(self, app, why, before, pasted, text, tried, mine, final):
+        """判斷貼上的那段被改成 text 算不算改字，算的話學新詞或改錯對照；有改卻沒記到時說明原因。
+
+        tried＝這段已經判斷過的改後內容；mine＝這段已經學過的詞和對照：同一次改字會判斷好幾次，
+        問不到模型時回傳 False（之後要再判斷一次）。
+        剛加進詞庫的名字不能當成「詞庫早就有還聽錯」，本人從詞庫刪掉的也不能又加回來。
+        """
         tag = "學詞結束" if final else "學詞結算"
         edited = learn.edited_segment(before, pasted, text)
         if not edited:
             log.info("%s（%s，%s）：貼上的那段沒有改", tag, app, why)
             return
+        if edited in tried:
+            log.info("%s（%s，%s）：和上次判斷時一樣", tag, app, why)
+            return
+        tried.add(edited)
         if not learn.looks_like_correction(pasted, edited):
             log.info("%s（%s，%s）：改動太大或只改標點，不算改字", tag, app, why)
             if learn.strip_punct(pasted) != learn.strip_punct(edited):  # 只改標點、空白不必提示
                 self.learn_hint("有看到你改字，但改動太大，沒有記下來")
             return
-        new, found, skipped = learn.study(pasted, edited, self.cfg)
+        words = [w for w in self.cfg.get("dictionary", []) if w not in mine]
+        new, found, skipped = learn.study(pasted, edited, {**self.cfg, "dictionary": words})
+        if learn.study_failed():
+            tried.discard(edited)
+            if not final and not new and not found:
+                log.info("%s（%s，%s）：問不到修稿模型，之後再判斷", tag, app, why)
+                return False
+        again = [x for x in [*new, *found] if x in mine]
+        new, found = [w for w in new if w not in mine], [p for p in found if p not in mine]
+        mine.update(new, found)
         added = [t for t in new if history.add_word(t)]
         pairs = [f"{wrong} → {right}" for wrong, right in found if history.add_replacement(wrong, right)]
+        if not added and not pairs and (new or found or again) and not skipped:
+            log.info("%s（%s，%s）：改的詞都已經記過", tag, app, why)
+            return
         if not added and not pairs:
             log.info("%s（%s，%s）：有改字，但沒有要記的詞（日常用詞不自動記 %d 個）", tag, app, why, len(skipped))
             self.learn_hint(f"「{skipped[0][0]}」是日常用詞，沒有自動記" if skipped else "沒有自動記；是聽錯的話可到詞庫自己加")
@@ -2227,11 +2291,31 @@ class VoiceInput:
             self.icon.notify(text, title)
         except Exception:
             log.exception("系統通知失敗")
-        if self.active_mode is not None:
-            return  # 正在錄下一段：浮動列和提示音都不打擾，通知已經發了
-        self.overlay.learned(text, 6, title)
+        with WATCH_LOCK:
+            self.unseen.append((text, title))
+            if len(self.unseen) > 1:
+                return  # 已經有一條執行緒在等，會一起顯示
+        # 另開執行緒等：這裡卡住的話，等待期間改的字就看不到了
+        threading.Thread(target=self.show_learned, daemon=True).start()
+
+    def show_learned(self):
+        """正在錄下一段或還在處理時先不打擾，等浮動列空下來再顯示，不然會以為沒記住。"""
+        deadline = time.time() + UNSEEN_SECONDS
+        while not self.quiet() and time.time() < deadline:
+            time.sleep(0.3)
+        with WATCH_LOCK:
+            items, self.unseen = self.unseen, []
+        if not self.quiet():
+            return  # 等太久了，通知中心還看得到
+        titles = {t for _, t in items}
+        self.overlay.learned("、".join(t for t, _ in items), 6, titles.pop() if len(titles) == 1 else "記住了")
         if self.cfg.get("beep", True):
             beep("learned")
+
+    def quiet(self):
+        """浮動列有沒有空：沒在錄音、沒有話在處理、也沒有正在顯示的提示。"""
+        return (self.active_mode is None and not self.working and self.jobs.empty()
+                and time.time() >= self.overlay.flash_until)
 
     # ---------- 結束 ----------
 

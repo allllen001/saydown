@@ -185,7 +185,8 @@ def focus(original, edited):
         if tag == "replace" and max(len(old), len(new)) > MAX_CHANGE:
             # 改了一個詞又緊接著補一句（「Cloud」→「Claude，另外請…」）：各取第一個標點前的部分
             old, new = CLAUSE_END.split(old)[0], CLAUSE_END.split(new)[0]
-        if max(len(old), len(new)) <= MAX_CHANGE:
+        # 沒改到的部分再長也要留著：後面的字被丟掉的話，「李佳穎」改成「李嘉穎」只看得到「李佳」
+        if tag == "equal" or max(len(old), len(new)) <= MAX_CHANGE:
             left.append(old)
             right.append(new)
     return "".join(left), "".join(right)
@@ -285,6 +286,7 @@ def common_words(words, cfg):
         return {w for w in words if w in found}
     except Exception:
         log.exception("判斷日常用詞失敗，這次先不記")
+        _local.failed = True
         return set(words)
 
 
@@ -322,14 +324,21 @@ def same_sound_guess(wrong, right):
     return sounds_alike(wrong, right)
 
 
+def study_failed():
+    """這條執行緒上一次 study 有沒有問不到模型（之後要再判斷一次，不能當成看過了）。"""
+    return getattr(_local, "failed", False)
+
+
 def study(original, edited, cfg):
     """從一次改字學東西，回傳（要加入詞庫的新詞, [(聽錯, 正確)], 因為是日常用詞而沒記的 [(聽錯, 正確)]）。"""
+    _local.failed = False
     original, edited = focus(original, edited)
     known = known_terms(original, edited, cfg)
     try:
         new, old = extract_terms(original, edited, cfg)
     except Exception:
         log.exception("挑出改正的詞失敗，只記詞庫已有的詞")
+        _local.failed = True
         new, old = [], []
     pairs = []
     # 中文新詞第一次只加詞庫，加了還聽錯才記對照：「王小明」和「王曉明」可能是兩個人

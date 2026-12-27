@@ -154,6 +154,7 @@ class Overlay:
         self.level_getter = level_getter  # 回傳 0~1 的目前音量
         self.limit = 540  # 錄音上限（秒），最後 60 秒改成倒數
         self.cmds = queue.Queue()
+        self.flash_until = 0.0  # 正在顯示的提示到什麼時候
         self.state = "hidden"
         self.label = ""
         self.since = 0.0
@@ -190,6 +191,7 @@ class Overlay:
 
     def flash(self, label, seconds=1.5):
         """短暫顯示訊息後自動消失，例如錄音太短、沒聽到聲音。"""
+        self.flash_until = time.time() + seconds
         self.cmds.put(("flash", label, seconds))
 
     def learned(self, words, seconds=6, title="已加入詞庫"):

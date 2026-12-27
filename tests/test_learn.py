@@ -62,7 +62,7 @@ PASTED = "請通知王小明老師明天開會。"
 EDITED = "請通知王曉明老師明天開會。"
 
 
-def watch(monkeypatch, reads, here=(), sessions=(), pasted=PASTED, terms=None):
+def watch(monkeypatch, reads, here=(), sessions=(), pasted=PASTED, terms=None, after=None):
     """模擬 watch_edits。每次讀取依序拿 reads、焦點在不在原輸入框拿 here（用完都算在），
     每次 sleep 依序把口述段數換成 sessions 的值（第一次 sleep 是貼上後的等待）。"""
     import types
@@ -94,6 +94,8 @@ def watch(monkeypatch, reads, here=(), sessions=(), pasted=PASTED, terms=None):
     me.settle_edit = types.MethodType(vi.VoiceInput.settle_edit, me)
     me.learn_hint = out.hints.append
     me.announce_learned = lambda words, pairs=(): out.learned.extend([*words, *pairs])
+    if after:
+        after(monkeypatch)
     vi.VoiceInput.watch_edits(me, pasted, 1)
     return out
 
@@ -383,3 +385,138 @@ def test_history_off_still_clears_expired(monkeypatch):
     monkeypatch.setattr(vi.history, "tidy", calls.append)
     vi.VoiceInput.tidy_history(types.SimpleNamespace(cfg={"history": False, "history_keep_days": 7}))
     assert calls == [7]
+
+
+# ---------- 12/27 審查第 31、32、33、36 題 ----------
+
+TAIL = "確認一下教室的鑰匙有沒有還，順便把上週的會議紀錄寄給大家。"
+
+
+@pytest.mark.parametrize("wrong, right", [("李佳穎", "李嘉穎"), ("陳宜君", "陳怡君")])
+def test_long_unchanged_text_keeps_the_whole_word(wrong, right):
+    old, new = learn.focus(f"開會前先找{wrong}{TAIL}", f"開會前先找{right}{TAIL}")
+    assert wrong in old and right in new
+
+
+def test_long_addition_is_still_ignored():
+    old, new = learn.focus("我用Cloud寫教案" + TAIL, "我用Claude寫教案，另外請幫我把整個版面重新排過再寄出去" + TAIL)
+    assert "Claude" in new and "版面" not in new
+
+
+def test_one_edit_never_becomes_a_replacement(monkeypatch):
+    """同一次改名字判斷兩次：第一次加進詞庫，第二次不能因為「詞庫已經有了」就記成永久對照。"""
+    import types
+
+    import voice_input as vi
+
+    words, pairs, hints, told = [], [], [], []
+    monkeypatch.setattr(learn, "extract_terms", lambda a, b, c: learn.sort_terms(["王曉明"], a, b, c))
+    monkeypatch.setattr(learn, "common_words", lambda w, c: set())
+    monkeypatch.setattr(vi.history, "add_word", lambda w: w not in words and not words.append(w))
+    monkeypatch.setattr(vi.history, "add_replacement", lambda a, b: not pairs.append((a, b)))
+    live = {"dictionary": []}
+    me = types.SimpleNamespace(cfg=live, learn_hint=hints.append, announce_learned=lambda w, p=(): told.append((w, p)))
+    tried, mine = set(), set()
+
+    def settle(text, tried, mine):
+        vi.VoiceInput.settle_edit(me, "a.exe", "離開輸入框", PASTED, PASTED, text, tried, mine, False)
+
+    settle(EDITED, tried, mine)
+    live["dictionary"] = ["王曉明"]  # 設定檔重新讀取了
+    settle(EDITED, tried, mine)
+    settle(EDITED.replace("明天", "後天"), tried, mine)  # 回來又改別的地方
+    assert (words, pairs, hints, len(told)) == (["王曉明"], [], [], 1)
+    settle(EDITED, set(), set())  # 下一次口述又聽錯、再改一次：這次要記
+    assert pairs == [("王小明", "王曉明")]
+
+
+def test_deleted_word_is_not_added_back(monkeypatch):
+    """學到後本人從詞庫刪掉，同一段再改別的地方時不能又加回來。"""
+    added = []
+    monkeypatch.setattr(learn, "study", lambda a, b, cfg: (["王曉明"], [], []))
+
+    def spy(mp):
+        mp.setattr("voice_input.history.add_word", lambda w: not added.append(w))
+
+    watch(monkeypatch, [EDITED, EDITED, EDITED.replace("明天", "後天"), ""], here=[False, True, False], after=spy)
+    assert added == ["王曉明"]
+
+
+@pytest.mark.parametrize("later", [EDITED, EDITED + "好"])  # 之後完全沒動，或在別處又打了字
+def test_model_offline_is_judged_again(monkeypatch, later):
+    """第一次結算時問不到模型，最後結算（同樣的內容）要再試一次。"""
+    calls = []
+
+    def extract(a, b):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("連不上")
+        return ["王曉明"], []
+
+    monkeypatch.setattr(learn.log, "exception", lambda *a: None)
+    out = watch(monkeypatch, [EDITED, later, ""], here=[False, True], terms=extract)
+    assert out.learned == ["王曉明"] and len(calls) == 2
+
+
+def fake_app(monkeypatch, **state):
+    import types
+
+    import voice_input as vi
+
+    shown = []
+    me = types.SimpleNamespace(
+        cfg={"beep": False}, active_mode=None, working=False, jobs=vi.queue.Queue(), unseen=[],
+        icon=types.SimpleNamespace(notify=lambda *a: None),
+        overlay=types.SimpleNamespace(flash_until=0, learned=lambda text, s, title: shown.append((text, title))),
+    )
+    me.__dict__.update(state)
+    me.quiet = types.MethodType(vi.VoiceInput.quiet, me)
+    me.show_learned = types.MethodType(vi.VoiceInput.show_learned, me)
+    return vi, me, shown
+
+
+def test_learned_waits_until_recording_and_polish_are_done(monkeypatch):
+    vi, me, shown = fake_app(monkeypatch, active_mode="cleanup")
+    me.unseen = [("王曉明", "已加入詞庫"), ("cloud → Claude", "記住了")]
+    steps = iter([lambda: me.__dict__.update(active_mode=None, working=True), lambda: me.__dict__.update(working=False)])
+
+    def tick(_):
+        assert not shown  # 還在錄音或處理：不能蓋掉
+        next(steps)()
+
+    monkeypatch.setattr(vi.time, "sleep", tick)
+    me.show_learned()
+    assert shown == [("王曉明、cloud → Claude", "記住了")] and me.unseen == []
+
+
+def test_announce_does_not_block_watching(monkeypatch):
+    vi, me, shown = fake_app(monkeypatch, active_mode="cleanup")
+    started = []
+    monkeypatch.setattr(vi.threading, "Thread", lambda target, daemon: type("T", (), {"start": lambda s: started.append(target)})())
+    vi.VoiceInput.announce_learned(me, ["王曉明"])
+    vi.VoiceInput.announce_learned(me, ["陳怡君"])
+    assert len(started) == 1 and len(me.unseen) == 2 and not shown
+
+
+def test_blank_input_box_is_read_again(monkeypatch):
+    reads = iter([("box", ""), (None, None), ("box", PASTED)])
+
+    def setup(mp):
+        mp.setattr(learn, "focused", lambda: next(reads))
+
+    out = watch(monkeypatch, [EDITED, ""], after=setup)
+    assert out.learned == ["王曉明"]
+
+
+def test_blank_box_stops_when_switched_away(monkeypatch):
+    import voice_input as vi
+
+    calls = []
+
+    def setup(mp):
+        apps = iter(["claude.exe"])
+        mp.setattr(vi, "foreground_exe", lambda: next(apps, "line.exe"))
+        mp.setattr(learn, "focused", lambda: calls.append(1) or ("box", ""))
+
+    out = watch(monkeypatch, [EDITED], after=setup)
+    assert len(calls) == 1 and "已切到別的程式" in out.logs[-1]

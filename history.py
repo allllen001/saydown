@@ -324,7 +324,7 @@ def change_list(key, edit):
     import learn
 
     def apply(cfg):
-        now = learn.replacements(cfg) if key == "replacements" else list(cfg.get("dictionary", []))
+        now = learn.replacements(cfg) if key == "replacements" else list(cfg.get(key, []))
         new = edit(now)
         if new is None:
             return False
@@ -381,13 +381,37 @@ def add_word(word):
     return add_words([word])
 
 
-def rename_word(old, new):
-    def edit(words):
-        if new != old and new in words:  # 改成已經有的詞：等於合併，把舊的拿掉
-            return [w for w in words if w != old]
-        return [new if w == old else w for w in words]  # 原地取代，保留順序
+def load_sound_words():
+    return configfile.read(CONFIG_PATH).get("sound_words", [])
 
-    return change_list("dictionary", edit)
+
+def can_sound(word):
+    """能不能設定「同音自動換」：兩個字以上、全部是中文的詞。"""
+    import soundfix
+
+    return bool(soundfix.HAN_WORD.fullmatch(word))
+
+
+def set_sound_word(word, on):
+    """詞庫裡的一個詞要不要「讀音一樣就自動換」。"""
+    def edit(words):
+        if (word in words) == on:
+            return None
+        return words + [word] if on else [w for w in words if w != word]
+
+    return change_list("sound_words", edit)
+
+
+def rename_word(old, new):
+    """改詞庫裡的一個詞，「同音自動換」的開關跟著走；改成已經有的詞等於合併，開關用那個詞自己的。"""
+    def edit(cfg):
+        words, sounds = cfg.get("dictionary", []), cfg.get("sound_words", [])
+        merge = new != old and new in words
+        cfg["dictionary"] = [w for w in words if w != old] if merge else [new if w == old else w for w in words]  # 保留順序
+        if old in sounds and old in words:
+            cfg["sound_words"] = [w for w in sounds if w not in (old, new)] + ([new] if not merge or new in sounds else [])
+
+    return configfile.change(edit, CONFIG_PATH)
 
 
 def remove_item(key, item):
@@ -647,6 +671,13 @@ def open_dictionary(parent, alone=False):
 
     bottom = tk.Frame(body, bg=PANEL)
     bottom.pack(fill="x", side="bottom", pady=(10, 0))
+    # 選一個詞，設定讀音一樣時要不要自動換
+    sound_row = tk.Frame(body, bg=PANEL)
+    sound_row.pack(fill="x", side="bottom", pady=(8, 0))
+    sound_button = glass.Button(sound_row, "打開", lambda: toggle_sound())
+    sound_button.pack(side="right")
+    sound_label = tk.Label(sound_row, bg=PANEL, fg=glass.MUTED, font=glass.FONT, anchor="w")
+    sound_label.pack(side="left", fill="x", expand=True)
     # exportselection=False：在輸入框反白文字時，清單選的詞才不會被取消（不然「刪除這個詞」會沒反應）
     box = tk.Listbox(body, font=font, activestyle="none", relief="flat", bd=0, highlightthickness=0, exportselection=False,
                      bg=PANEL, fg=glass.INK, selectbackground=glass.ACCENT_SOFT, selectforeground=glass.INK)
@@ -677,11 +708,33 @@ def open_dictionary(parent, alone=False):
         else:
             empty.place(relx=0.5, rely=0.4, anchor="center")
         show_count()
+        show_sound()
 
     def show_count():
         if win.winfo_exists():
             words, pairs = shown["words"], shown["pairs"]
             count.config(text=f"{len(words)} 個詞、{len(pairs)} 條對照" if pairs else f"{len(words)} 個詞", fg=glass.MUTED)
+
+    def picked_word():
+        picked = box.curselection()
+        return shown["words"][picked[0]] if picked and picked[0] < len(shown["words"]) else None
+
+    def show_sound(*_):
+        target = picked_word()
+        if target is None or not can_sound(target):
+            sound_button.pack_forget()
+            sound_label.config(text="選一個中文詞，可設定同音自動換" if target is None else "這個詞不能設定同音自動換")
+            return
+        on = target in load_sound_words()
+        sound_button.set_text("關掉" if on else "打開")
+        sound_button.pack(side="right")
+        sound_label.config(text="同音自動換：開" if on else "同音自動換：關（人名不建議開）")
+
+    def toggle_sound():
+        target = picked_word()
+        if target is not None:
+            set_sound_word(target, target not in load_sound_words())
+            show_sound()
 
     shown = {"words": [], "pairs": []}  # 清單目前顯示的內容，用位置分辨是詞還是改錯對照
 
@@ -717,6 +770,7 @@ def open_dictionary(parent, alone=False):
             if r["from"] == wrong:
                 box.selection_clear(0, "end")
                 box.selection_set(len(shown["words"]) + i)
+                show_sound()
                 box.see(len(shown["words"]) + i)
         heard_entry.focus_set()
 
@@ -743,6 +797,7 @@ def open_dictionary(parent, alone=False):
                     i = words.index(new)
                     box.selection_clear(0, "end")
                     box.selection_set(i)
+                    show_sound()
                     box.see(i)
             return
         if not new:
@@ -753,6 +808,7 @@ def open_dictionary(parent, alone=False):
         if new in shown["words"]:
             i = shown["words"].index(new)
             box.selection_set(i)
+            show_sound()
             box.see(i)
 
     def edit(*_):
@@ -784,6 +840,7 @@ def open_dictionary(parent, alone=False):
         refresh()
         if box.size():  # 選到原本的下一個，可以接著刪
             box.selection_set(min(picked[0], box.size() - 1))
+            show_sound()
 
     def undo():
         if not removed:
@@ -800,6 +857,7 @@ def open_dictionary(parent, alone=False):
             i = rows.index(item) + (0 if key == "dictionary" else len(words))
             box.selection_clear(0, "end")
             box.selection_set(i)
+            show_sound()
             box.see(i)
 
     def escape(_):
@@ -817,6 +875,7 @@ def open_dictionary(parent, alone=False):
     entry.bind("<Return>", add)
     heard_entry.bind("<Return>", lambda e: correct_entry.focus_set())
     correct_entry.bind("<Return>", add_pair)
+    box.bind("<<ListboxSelect>>", show_sound)
     box.bind("<Double-1>", edit)
     box.bind("<Return>", edit)
     box.bind("<Delete>", lambda e: remove())

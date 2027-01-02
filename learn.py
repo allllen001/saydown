@@ -46,16 +46,18 @@ def _uia():
 
 def focused():
     """目前有鍵盤焦點的元件與它的文字；讀不到就回傳 (None, None)。"""
-    uia, UIA = _uia()
-    el = uia.GetFocusedElement()
-    if el is None:
-        return None, None
-    return el, read(el)
+    el = focused_element()
+    return (None, None) if el is None else (el, read(el))
 
 
 def focused_element():
+    """切換視窗的瞬間 Windows 可能回報錯誤，當成暫時讀不到，不要整段不觀察。"""
     uia, _ = _uia()
-    return uia.GetFocusedElement()
+    try:
+        return uia.GetFocusedElement()
+    except Exception as e:
+        log.debug("讀不到游標所在的元件：%r", e)
+        return None
 
 
 # 確定不能打字的元件：按鈕、清單（桌面圖示、檔案總管）、選單、樹狀、分頁、整個視窗、沒有文字的文件
@@ -256,6 +258,12 @@ def known_terms(original, edited, cfg):
     return [w for w in cfg.get("dictionary", []) if len(w) >= 2 and edited.count(w) > original.count(w)]
 
 
+def sentence_like(term):
+    """模型有時把整句話當成一個詞（「我現在寫某某」）；收進詞庫會被辨識模型吐進別的句子。"""
+    plain = re.sub("自我|吉他|其他", "", term)
+    return bool(re.search("[我你您他她它]|現在", plain)) or len(re.findall(r"[一-鿿]", term)) > 12
+
+
 COMMON_PROMPT = """判斷每個詞是不是一般人日常說話、寫文章就會用到的普通詞（例如：已經、公開、規劃、入口、可以、上課、比對、不改變）。
 人名、地名、校名、產品名、系統或模組名稱、專業術語、不成詞的錯字都不是普通詞。
 只輸出 JSON 陣列，列出其中的普通詞；都不是就輸出 []。"""
@@ -336,6 +344,7 @@ def study(original, edited, cfg):
     known = known_terms(original, edited, cfg)
     try:
         new, old = extract_terms(original, edited, cfg)
+        new = [w for w in new if not sentence_like(w)]
     except Exception:
         log.exception("挑出改正的詞失敗，只記詞庫已有的詞")
         _local.failed = True

@@ -12,4 +12,5 @@ opencc-python-reimplemented
 comtypes
 pypdf
 pypinyin
+jieba
 hf_xet

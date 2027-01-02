@@ -57,6 +57,9 @@ def _tidy(cfg):
         words = [words]
     if "dictionary" in cfg:
         cfg["dictionary"] = [w for w in words if isinstance(w, str) and w.strip()] if isinstance(words, list) else []
+    if "sound_words" in cfg:
+        sounds = cfg["sound_words"]
+        cfg["sound_words"] = [w for w in sounds if isinstance(w, str)] if isinstance(sounds, list) else []
     if "replacements" in cfg and not isinstance(cfg["replacements"], list):
         cfg["replacements"] = []
     for key in ("hotkeys", "app_tones"):

@@ -77,6 +77,7 @@ import icon  # noqa: E402
 import learn  # noqa: E402
 import mousehook  # noqa: E402
 import selfcorrect  # noqa: E402
+import soundfix  # noqa: E402
 from overlay import LONG_WAIT, Overlay  # noqa: E402
 
 SAMPLE_RATE = 16000
@@ -391,6 +392,47 @@ def set_language(code):
 
 LLM_TERM_LIMIT = 300  # 修稿提示詞最多帶幾個詞；匯入文件後詞庫可能上百個，太多會拖慢修稿
 WHISPER_PROMPT_TOKENS = 200  # Whisper 的提示最多 223 個 token，超過會從前面被截掉（連開頭的說明都不見）
+
+
+PROMPT_WORDS = "可能出現的詞："
+
+
+def drop_prompt_echo(text, prompt):
+    """Whisper 偶爾把提示裡的詞一長串吐進結果（「甲、乙、丙：甲、丁…」），整串刪掉。回傳（文字, 刪掉幾個詞）。
+
+    使用者也可能真的在唸清單，所以要八個以上，而且同樣三個以上不同的詞緊接著又來一次，或和提示的順序完全一樣，才刪。
+    """
+    words = prompt.partition(PROMPT_WORDS)[2].removesuffix("。").split("、")
+    if len(words) < 4:
+        return text, 0
+    at = {w: i for i, w in enumerate(words)}
+    term = "(?:" + "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True)) + ")(?![A-Za-z0-9])"
+    dropped = []
+
+    def check(m):
+        said = [at[w] for w in re.findall(term, m.group())]
+        in_order = all(b == a + 1 for a, b in zip(said, said[1:]))
+        again = any(said[i:i + n] == said[i + n:i + 2 * n] and len(set(said[i:i + n])) >= 3 for n in range(3, len(said) // 2 + 1)
+                    for i in range(len(said) - 2 * n + 1))
+        if in_order or again:
+            dropped.extend(said)
+            return ""
+        return m.group()
+
+    left = re.sub(rf"(?<![A-Za-z0-9]){term}(?:[、，,：:；;]\s*{term}){{7,}}[、，,：:；;]?", check, text)
+    return (left, len(dropped)) if re.search(r"\w", left) else (text, 0)
+
+
+def fix_same_sound(text, cfg):
+    """讀音和詞庫一樣、字不對的地方換回來（詞庫視窗裡打開的詞才換）。回傳（文字, [(原本, 換成)]）。"""
+    try:
+        words = cfg.get("dictionary") or []
+        allowed = [w for w in cfg.get("sound_words") or [] if w in words]
+        # 使用者自己設的「代課 → 帶課」不能又被換回去
+        return soundfix.fix(text, allowed, [*words, *(r["to"] for r in learn.replacements(cfg))])
+    except Exception:
+        log.exception("同音換字失敗，照原本的字")
+        return text, []
 
 
 def llm_terms(cfg):
@@ -983,8 +1025,11 @@ class VoiceInput:
         return "　".join(keys)
 
     def set_state(self, state, text):
-        self.icon.icon = make_icon(state)
-        self.icon.title = f"{APP_NAME}：{text}"[:127]  # Windows 系統匣提示上限 128 字
+        try:
+            self.icon.icon = make_icon(state)
+            self.icon.title = f"{APP_NAME}：{text}"[:127]  # Windows 系統匣提示上限 128 字
+        except Exception:  # Windows 偶爾回報圖示失效（12/28）：只是圖示沒換，不能害這段話處理失敗
+            log.warning("更新系統匣圖示失敗", exc_info=True)
 
     # ---------- 啟動 ----------
 
@@ -1047,6 +1092,8 @@ class VoiceInput:
                 "仍然失敗請在系統匣圖示按右鍵 →「開啟記錄檔」查看原因。",
             )
             return
+        if self.cfg.get("sound_words"):
+            threading.Thread(target=soundfix.warm_up, daemon=True).start()
         # 先讓 Ollama 把模型載進顯示卡，第一次使用才不會等很久。
         # 開機自動啟動時 Ollama 可能還沒起來；失敗也照樣啟用快捷鍵（修稿失敗會改貼原始辨識）。
         if polish_on(self.cfg):
@@ -1098,7 +1145,7 @@ class VoiceInput:
                 )
         with self.whisper_lock:
             self.model, self.device = model, device
-            self._prompt_cache = (None,)  # 不同模型的 tokenizer 可能不同
+            self._prompt_cache = (None, "")  # 不同模型的 tokenizer 可能不同
         log.info("語音辨識：%s（%s）", name, "GPU" if device == "cuda" else "CPU")
         return downloaded
 
@@ -1710,12 +1757,12 @@ class VoiceInput:
         tok = self.model.hf_tokenizer
         picked = []
         for w in reversed(words):
-            trial = prompt + "可能出現的詞：" + "、".join([w] + picked) + "。"
+            trial = prompt + PROMPT_WORDS + "、".join([w] + picked) + "。"
             if len(tok.encode(trial, add_special_tokens=False).ids) > WHISPER_PROMPT_TOKENS:
                 break
             picked.insert(0, w)
         if picked:
-            prompt += "可能出現的詞：" + "、".join(picked) + "。"
+            prompt += PROMPT_WORDS + "、".join(picked) + "。"
         if len(picked) < len(words):
             log.info("詞庫 %d 個詞，Whisper 提示只放得下最常用的 %d 個", len(words), len(picked))
         self._prompt_cache = (words, prompt)
@@ -1981,6 +2028,7 @@ class VoiceInput:
         """辨識、修稿、貼上一段錄音。有辨識到文字回傳 True。retry＝重新辨識上一段：只放進剪貼簿，不自動貼上。"""
         t0 = self.wait_since = time.time()
         unpolished, self.corrected = False, []
+        command = bool(selected) or mode == "ask"  # 說的是指令（「把代課改成帶課」）：不做同音換字
         copy_only = None  # 不貼上、只放剪貼簿時要顯示的話
         raw, early = self.transcribe_job(audio, chunk)
         seconds = len(audio) / SAMPLE_RATE
@@ -1999,7 +2047,14 @@ class VoiceInput:
         # 改錯對照（從使用者改字學到）：修稿前先換好，修稿模型拿到的就是對的詞；歷史紀錄照實存聽到的原文
         heard, pairs = raw, learn.replacements(self.cfg)
         words = self.cfg.get("dictionary", [])
-        raw = learn.apply_replacements(raw, pairs, words)
+        if self.cfg.get("history", True):  # 沒有歷史紀錄就找不回原話，寧可留著
+            raw, echoed = drop_prompt_echo(raw, getattr(self, "_prompt_cache", (None, ""))[1])
+            if echoed:
+                log.info("刪掉辨識模型吐出來的提示詞（%d 個）", echoed)
+                self.notify("刪掉一串多出來的詞", f"辨識模型重複吐出 {echoed} 個詞庫的詞。如果是你說的，原話在「歷史紀錄」的原始辨識。")
+        raw, swapped = learn.apply_replacements(raw, pairs, words), []
+        if not command:
+            raw, swapped = fix_same_sound(raw, self.cfg)
         if mode == "cleanup" and app:
             tone = self.cfg.get("app_tones", DEFAULT_APP_TONES).get(app, mode)
             if tone in ("cleanup", "formal", "chat"):  # 手動改設定檔打錯字時照一般聽寫，不要整句失敗
@@ -2030,7 +2085,7 @@ class VoiceInput:
                     edited, result = self.run_polish(lambda: self.edit_or_dictate(mode, selected, raw), limit)
                     source_len = len(selected)
                     if not edited:  # 貼上時會取代反白的文字，和平常打字一樣
-                        selected, dictated = "", True
+                        selected, dictated, command = "", True, False
                 elif mode == "ask":
                     result = self.run_polish(lambda: self.ask_llm_ask(raw), limit)
                     source_len = len(raw)
@@ -2072,6 +2127,9 @@ class VoiceInput:
         if not selected and mode != "ask":
             # 修稿模型可能又改回聽錯的寫法，貼上前再換一次；改寫選取文字時沒被改到的地方要一字不改，不套用
             result = learn.apply_replacements(result, pairs, words)
+            if mode != "english" and not command:
+                result, more = fix_same_sound(result, self.cfg)
+                swapped += more
         t2 = time.time()
         log.info(
             "模式=%s%s 音訊=%.1fs 音量=%.4f 辨識=%.2fs 修稿=%.2fs 字數=%d→%d%s",
@@ -2104,11 +2162,15 @@ class VoiceInput:
             self.job_overlay().flash("沒有輸入框：文字已複製，按 Ctrl+V 貼上", 4)
         elif self.cfg.get("auto_learn", True) and polish and not unpolished:  # 從改字挑出新詞也要用修稿模型
             threading.Thread(target=self.watch_edits, args=(result, self.session), daemon=True).start()
+        seen = [p for p in dict.fromkeys(swapped) if p[1] in result or mode == "english"]
         if unpolished and not no_input:  # 不然使用者只會覺得「怎麼沒修好」，不知道是修稿模型沒回應
             self.job_overlay().flash(f"未修稿：{unpolished}", 4)
         elif self.corrected and not no_input and not copy_only and polish:  # 刪了說過的話要讓使用者看得到
             old, new = (t if len(t) <= 10 else t[:9] + "…" for t in self.corrected[-1])
-            self.job_overlay().flash(f"照改口改了：{old} → {new}", 4)
+            self.job_overlay().flash(f"照改口改了：{old} → {new}" + (f"；同音換字 {len(seen)} 處" if seen else ""), 4)
+        elif seen and not no_input and not copy_only:  # 自動換了字也要讓使用者看得到
+            more = f" 等 {len(seen)} 處" if len(seen) > 1 else ""
+            self.job_overlay().flash(f"同音換字：{seen[0][0]} → {seen[0][1]}{more}", 4)
         if self.cfg.get("history", True):
             try:
                 saved_mode = f"translate:{translate_target(self.cfg) or 'en'}" if mode == "english" else mode

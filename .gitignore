@@ -22,3 +22,10 @@ build/
 dist/
 build_log.txt
 config.restored
+
+# 共用詞庫與新版提醒的狀態
+words_sync*
+config.before-sync-*.json
+update.json
+update.*.tmp
+config.bak*.json

@@ -102,7 +102,7 @@ def _phrase(run, edges, start, word):
 
 def fix(text, words, dictionary=()):
     """回傳（換好的文字, [(原本, 換成)]）。words＝允許自動換的詞；dictionary＝整份詞庫，裡面的詞都不動。"""
-    words = sorted({w for w in words if HAN_WORD.fullmatch(w)}, key=len, reverse=True)
+    words = sorted({w for w in words if HAN_WORD.fullmatch(w)}, key=lambda w: (-len(w), w))  # 一樣長時也要有固定順序
     if not words:
         return text, []
     known = {w for w in (*words, *dictionary, *PROTECT) if len(w) >= 2}

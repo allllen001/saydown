@@ -60,6 +60,9 @@ def _tidy(cfg):
     if "sound_words" in cfg:
         sounds = cfg["sound_words"]
         cfg["sound_words"] = [w for w in sounds if isinstance(w, str)] if isinstance(sounds, list) else []
+    if "sync_deleted" in cfg:
+        gone = cfg["sync_deleted"]
+        cfg["sync_deleted"] = [k for k in gone if isinstance(k, str)] if isinstance(gone, list) else []
     if "replacements" in cfg and not isinstance(cfg["replacements"], list):
         cfg["replacements"] = []
     for key in ("hotkeys", "app_tones"):
@@ -101,13 +104,36 @@ def _backup(path, cfg):
         pass  # 備份失敗不影響存設定，下次再備份
 
 
-def change(edit, path=None):
-    """edit(cfg) 直接改 cfg；沒有東西要改就回傳 False，不寫檔。設定檔壞掉時丟出錯誤，不會蓋掉它。"""
+def word_keys(cfg):
+    """共用詞庫用的鍵：w:詞、s:同音自動換的詞、p:對照的「聽成」（不分大小寫）。"""
+    return ({f"w:{w}" for w in cfg.get("dictionary") or []} | {f"s:{w}" for w in cfg.get("sound_words") or []}
+            | {f"p:{r['from'].lower()}" for r in cfg.get("replacements") or []
+               if isinstance(r, dict) and isinstance(r.get("from"), str)})
+
+
+def _note_deleted(cfg, before):
+    """記下這次刻意刪掉的詞（sync_deleted），共用詞庫（wordsync.py）才分得出是使用者刪的，還是設定檔壞掉變少的。"""
+    now = word_keys(cfg)
+    gone = (set(cfg.get("sync_deleted") or []) | before) - now
+    if gone:
+        cfg["sync_deleted"] = sorted(gone)
+    else:
+        cfg.pop("sync_deleted", None)
+
+
+def change(edit, path=None, syncing=False):
+    """edit(cfg) 直接改 cfg；沒有東西要改就回傳 False，不寫檔。設定檔壞掉時丟出錯誤，不會蓋掉它。
+
+    syncing＝共用詞庫自己在改，少掉的詞不是使用者刪的。
+    """
     path = path or paths.CONFIG_PATH
     with lock():
         cfg = read(path)
+        before = word_keys(cfg)
         if edit(cfg) is False:
             return False
+        if not syncing and path.with_name("words_sync.json").exists():  # 有在共用才需要記
+            _note_deleted(cfg, before)
         _write(path, cfg)
         _backup(path, cfg)
     return True
@@ -139,6 +165,7 @@ def repair(path=None):
             cfg, how = read(backup_path(path)), "backup"
         except (OSError, ValueError):
             cfg, how = read(paths.DEFAULT_CONFIG), "default"
+        path.with_name(paths.RESTORED.name).touch()  # 一定要比還原早：不然共用詞庫會把少掉的詞當成刪除
         _replace(path, path.with_name("config.broken.json"))
         _write(path, cfg)
         return how

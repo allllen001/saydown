@@ -400,7 +400,7 @@ def good_pair(wrong, right, cfg):
         return False  # 只差大小寫，或只是在原本的字前後補字（「教室」→「視聽教室」），都不是聽錯
     if not LATIN.search(wrong) and len(wrong) < 2:
         return False  # 中文單一個字到處都是，換掉會改壞別的句子
-    if wrong in cfg.get("dictionary", []):
+    if wrong.lower() in {w.lower() for w in cfg.get("dictionary", [])}:  # 套用時不分大小寫
         return False
     return all(r["from"].lower() != wrong.lower() for r in replacements(cfg))  # 套用時不分大小寫
 

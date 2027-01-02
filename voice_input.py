@@ -78,6 +78,8 @@ import learn  # noqa: E402
 import mousehook  # noqa: E402
 import selfcorrect  # noqa: E402
 import soundfix  # noqa: E402
+import update  # noqa: E402
+import wordsync  # noqa: E402
 from overlay import LONG_WAIT, Overlay  # noqa: E402
 
 SAMPLE_RATE = 16000
@@ -945,6 +947,19 @@ def set_autostart(on):
     log.info("開機自動啟動：%s", "開" if on else "關")
 
 
+class TrayIcon(pystray.Icon):
+    """系統匣圖示；多了「按一下通知」：pystray 不處理，這裡轉給 on_notice_click。"""
+
+    on_notice_click = None
+
+    def _on_notify(self, wparam, lparam):
+        if lparam == 0x405:  # NIN_BALLOONUSERCLICK
+            if self.on_notice_click:
+                self.on_notice_click()
+            return
+        super()._on_notify(wparam, lparam)
+
+
 class VoiceInput:
     def __init__(self, config):
         self.cfg = config
@@ -990,7 +1005,9 @@ class VoiceInput:
         self.active_key = None
         self.overlay = Overlay(lambda: self.level)
         self.overlay.limit = number(config, "max_seconds", 540)
-        self.icon = pystray.Icon(
+        self.update_shown = None  # 系統匣選單上的新版號
+        self.update_notice = 0.0  # 什麼時候跳「有新版」通知；之後又跳了別的通知就歸零
+        self.icon = TrayIcon(
             "voice_input",
             make_icon("loading"),
             f"{APP_NAME}：載入中…",
@@ -1010,9 +1027,12 @@ class VoiceInput:
                 pystray.MenuItem(
                     f"{APP_NAME} {__version__}{' CPU 版' if paths.CPU_ONLY else ''} · 更新紀錄", self.open_changelog
                 ),
+                pystray.MenuItem(lambda _: f"下載新版 {update.available()}", self.download_update,
+                                 visible=lambda _: update.available() is not None),
                 pystray.MenuItem("結束", self.quit),
             ),
         )
+        self.icon.on_notice_click = self.notice_clicked
 
     def hotkey_summary(self):
         keys = [f"{key_label(k)}={MODES[m]['label']}" for k, m in self.cfg["hotkeys"].items()]
@@ -1050,6 +1070,7 @@ class VoiceInput:
 
     def notify(self, title, message):
         """Windows 通知：會留在通知中心，錯過也找得到。"""
+        self.update_notice = 0.0
         try:
             self.icon.notify(message, title)
         except Exception:
@@ -1066,6 +1087,46 @@ class VoiceInput:
             update_config("notices", self.cfg["notices"])
         except OSError:
             log.exception("記錄提醒失敗")
+
+    def notice_clicked(self):
+        """Windows 不會說按的是哪一則通知，所以只在剛跳「有新版」時有效，而且只開說明頁、不直接下載。"""
+        version = update.available()
+        if version and time.time() - self.update_notice < 600:
+            os.startfile(update.page(version))
+
+    def download_update(self, *_):
+        """用瀏覽器下載新版安裝檔；要不要裝由使用者決定。"""
+        version = update.available()
+        if version:
+            log.info("下載新版 %s", version)
+            os.startfile(update.link(version))
+
+    def watch_updates(self):
+        """每天看一次有沒有新版。查不到就晚點再試，不打擾使用者。"""
+        time.sleep(60)  # 剛開機時先讓模型載入
+        while True:
+            try:
+                if self.cfg.get("update_check", True):
+                    if update.due():
+                        update.check()
+                    self.announce_update()
+            except (requests.RequestException, OSError, ValueError) as e:
+                log.info("查新版失敗，晚點再試：%s", type(e).__name__)
+            except Exception:
+                log.exception("查新版失敗")
+            time.sleep(update.RETRY)
+
+    def announce_update(self):
+        version = update.available()
+        if version != self.update_shown:  # 有變才重建選單，不要在使用者開著選單時換掉
+            self.update_shown = version
+            self.icon.update_menu()
+        if version and update.should_notify(version):
+            update.notified(version)
+            log.info("有新版 %s", version)
+            self.notify(f"Saydown 有新版 {version}",
+                        "在系統匣圖示按右鍵 →「下載新版」，下載完執行它就好；設定、詞庫和歷史都會留著。按這則通知可以看改了什麼。")
+            self.update_notice = time.time()
 
     def load_models(self):
         downloaded = False
@@ -2349,6 +2410,7 @@ class VoiceInput:
         """學到新詞或改錯對照：Windows 通知（會留在通知中心，錯過也找得到）＋浮動列綠勾 6 秒＋輕提示音。"""
         text = "、".join([*words, *pairs])
         title = "已加入詞庫" if not pairs else "記住了" if not words else "已加入詞庫、記住了改錯"
+        self.update_notice = 0.0
         try:
             self.icon.notify(text, title)
         except Exception:
@@ -2392,6 +2454,9 @@ class VoiceInput:
         threading.Thread(target=self.watch_config, daemon=True).start()
         threading.Thread(target=self.load_models, daemon=True).start()
         threading.Thread(target=self.tidy_history, daemon=True).start()
+        threading.Thread(target=wordsync.Syncer(self.notify).run, daemon=True).start()
+        if paths.FROZEN:  # 直接跑原始碼的是開發者，用 git 更新
+            threading.Thread(target=self.watch_updates, daemon=True).start()
         self.icon.run()
 
 

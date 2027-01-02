@@ -18,6 +18,8 @@ DATA = (Path(os.environ["SAYDOWN_DATA"]) if os.environ.get("SAYDOWN_DATA")
         else Path(os.environ["APPDATA"]) / "Saydown" if FROZEN else SRC)
 CONFIG_PATH = DATA / "config.json"
 DEFAULT_CONFIG = RES / "config.example.json"
+# 設定檔剛從備份或預設值還原：共用詞庫（wordsync.py）看到它，就不會把少掉的詞當成使用者刪的
+RESTORED = DATA / "words_sync.restored"
 ICO_PATH = RES / "saydown.ico"
 # CPU 版安裝檔不含 NVIDIA 函式庫，打包時放一個標記檔，程式就一律用 CPU 辨識
 CPU_ONLY = (RES / "cpu-only").exists()
@@ -36,6 +38,7 @@ def ensure_data():
     if usable:
         # 守護程式、設定視窗也可能先跑到這裡；留個記號，主程式啟動時才知道要通知（configfile.repair）
         CONFIG_PATH.with_name("config.restored").touch()
+    RESTORED.touch()
     shutil.copyfile(backup if usable else DEFAULT_CONFIG, CONFIG_PATH)
 
 

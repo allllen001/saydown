@@ -23,6 +23,7 @@ def test_heartbeat_starts_before_model_loading(monkeypatch):
         pass
 
     me = types.SimpleNamespace(icon=types.SimpleNamespace(run=lambda: None),
-                               watch_config=watch_config, load_models=load_models, tidy_history=lambda: None)
+                               watch_config=watch_config, load_models=load_models, tidy_history=lambda: None,
+                               notify=lambda *a: None)
     vi.VoiceInput.run(me)
     assert started.index("watch_config") < started.index("load_models")

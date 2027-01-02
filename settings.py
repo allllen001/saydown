@@ -2,6 +2,8 @@
 
 import os
 import sys
+import threading
+import time
 
 import requests
 
@@ -9,6 +11,8 @@ import changelog
 import configfile
 import history
 import paths
+import update as updates
+import wordsync
 
 paths.ensure_data()
 BASE = paths.DATA
@@ -127,6 +131,32 @@ def days_question(value, old, count):
     before = f"維持原本的 {old} 天" if old else "維持不限天數"
     return (f"保留天數改成 {value} 天，會永久刪除 {value} 天以前的{lost}歷史紀錄，刪掉就找不回來。\n\n"
             f"確定要改嗎？按「否」會{before}。")
+
+
+def sync_question(folder, more, less, computers, unread=0):
+    """開始共用前要問的話：會發生什麼事、詞會放到哪裡。"""
+    found = f"資料夾裡已經有：{'、'.join(computers)}。\n" if computers else (
+        "資料夾裡還沒有別台電腦的詞庫。如果另一台已經開始共用，請先按「否」，等雲端硬碟同步完再試。\n")
+    if unread:
+        found += f"有 {unread} 個檔現在讀不到，之後讀到會再合併。\n"
+    change = (f"這台的詞庫會多 {more} 項、少 {less} 項。" if more or less else "這台的詞庫不會變。")
+    return (f"詞庫、同音自動換和改錯對照會放到：\n{folder}\n\n{found}{change}\n\n"
+            "詞庫裡如果有學生姓名，也會一起放進雲端硬碟，請不要把這個資料夾分享給別人。\n"
+            "歷史紀錄和其他設定不會放上去。\n\n要開始共用嗎？")
+
+
+def sync_text(folder, state):
+    """設定視窗顯示的共用狀態。"""
+    if not folder:
+        return "沒有共用，詞庫只在這台電腦"
+    if state.get("error"):
+        return f"{state['error']}，連上後會自動繼續"
+    names, at = state.get("computers") or [], state.get("at")
+    if not names or not at:
+        return "準備中…"
+    when = time.strftime("%m/%d %H:%M", time.localtime(at))
+    only = "；還沒看到另一台" if len(names) < 2 else ""
+    return f"{when} 已同步：{'、'.join(names)}{only}"
 
 
 def run_window():
@@ -315,6 +345,140 @@ def run_window():
     spin.bind("<FocusOut>", save_days)
     spin.bind("<Return>", save_days)
     tk.Label(line, text="天（0＝不限）", bg=PANEL, fg=MUTED, font=FONT).pack(side="left", padx=6)
+
+    # ---- 共用詞庫 ----
+    share = card("幾台電腦共用詞庫")
+    line = row(share, "共用詞庫")
+    sync_hint = tk.Label(share, bg=PANEL, fg=MUTED, font=FONT, anchor="w", justify="left", wraplength=int(470 * sc))
+    sync_hint.pack(fill="x", pady=(0, 4))
+
+    placed, busy = [None], []
+
+    def background(work, done):
+        """雲端硬碟可能很慢：在背景做，做完回到畫面的執行緒呼叫 done(結果)；失敗時結果是那個錯誤。"""
+        result = []
+
+        def run():
+            try:
+                result.append(work())
+            except Exception as e:  # 一定要有結果，不然畫面會一直停在「讀取中…」
+                result.append(e)
+
+        def wait():
+            done(result[0]) if result else root.after(150, wait)
+
+        threading.Thread(target=run, daemon=True).start()
+        wait()
+
+    def show_sync():
+        if busy:
+            return
+        folder = load().get("sync_dir") or ""
+        sync_hint.config(text=sync_text(folder, wordsync.status()) + (f"\n{folder}" if folder else ""))
+        if placed[0] == bool(folder):  # 沒變就不重排，免得閃爍或剛好按不到
+            return
+        placed[0] = bool(folder)
+        for button in (start_button, pick_button, stop_button):
+            button.pack_forget()
+        for button in ((stop_button,) if folder else (start_button, pick_button)):
+            button.pack(side="left", padx=(0, 8))
+
+    def poll_sync():
+        try:
+            show_sync()
+        except (OSError, ValueError):
+            pass
+        root.after(3000, poll_sync)
+
+    def start_sync(find, create=False):
+        """find()＝找出要用的資料夾，在背景執行；找不到回傳 None。"""
+        if busy:
+            return
+        cfg = load()
+        busy.append(1)
+        sync_hint.config(text="讀取中…")
+
+        def work():
+            folder = find()
+            return folder and (str(folder), wordsync.preview(cfg, folder))
+
+        def ask(found):
+            busy.clear()
+            if isinstance(found, Exception):
+                return failed()
+            if not found:
+                messagebox.showinfo("Saydown", "找不到 Google 雲端硬碟。\n\n請先安裝「Google 雲端硬碟電腦版」並登入"
+                                    "（兩台電腦要用同一個帳號），或按「選資料夾」改用別的雲端硬碟。", parent=root)
+            elif messagebox.askyesno("Saydown", sync_question(found[0], *found[1]), parent=root):
+                busy.append(1)
+                background(lambda: create and os.makedirs(found[0], exist_ok=True), lambda e: finish(found[0], e))
+                return
+            show_sync()
+
+        def finish(folder, error):
+            busy.clear()
+            if isinstance(error, Exception):
+                return failed()
+            saved(sync_dir=folder)
+            show_sync()
+
+        def failed():
+            show_sync()
+            messagebox.showerror("Saydown", "這個資料夾現在不能用，請確認雲端硬碟已經打開，再試一次。", parent=root)
+
+        background(work, ask)
+
+    def start_google():
+        def find():
+            drive = wordsync.google_drive()
+            return drive and drive / wordsync.FOLDER
+
+        start_sync(find, create=True)
+
+    def pick_folder():
+        from tkinter import filedialog
+
+        folder = filedialog.askdirectory(parent=root, title="選一個每台電腦都會同步的資料夾", mustexist=True)
+        if folder:
+            start_sync(lambda: os.path.normpath(folder))
+
+    def stop_sync():
+        saved(sync_dir="")
+        show_sync()
+
+    start_button = glass.Button(line, "用 Google 雲端硬碟共用", start_google, kind="accent")
+    pick_button = glass.Button(line, "選資料夾", pick_folder)
+    stop_button = glass.Button(line, "停止共用", stop_sync)
+    poll_sync()
+
+    # ---- 新版 ----
+    news = card("新版")
+    remind = tk.BooleanVar(value=cfg.get("update_check", True))
+    line = row(news, "新版提醒")
+    glass.Toggle(line, remind, lambda: (saved(update_check=remind.get()), show_news())).pack(side="left")
+    news_hint = tk.Label(line, bg=PANEL, fg=MUTED, font=FONT)
+    news_button = glass.Button(line, "檢查新版", lambda: check_news())
+    news_button.pack(side="right")
+    news_hint.pack(side="left", padx=(12, 0))
+
+    def show_news(text=""):
+        version = updates.available()
+        news_button.set_text("下載新版" if version else "檢查新版")
+        news_hint.config(text=f"有新版 {version}" if version else text or (
+            "每天看一次，有新版會通知" if remind.get() else "已關閉，可以自己按右邊檢查"))
+
+    def check_news():
+        version = updates.available()
+        if version:
+            os.startfile(updates.link(version))
+            return
+        news_hint.config(text="檢查中…")
+
+        background(updates.check, lambda found: show_news(
+            "已經是最新版" if isinstance(found, str) else
+            "現在查不到，請稍後再試" if isinstance(found, ValueError) else "連不上網路，請稍後再試"))
+
+    show_news()
 
     # ---- 依程式切換語氣 ----
     tones = card("依程式切換語氣")  # 不伸展：整頁可以捲動，高度跟著內容
